@@ -47,11 +47,10 @@ Aliases: `/dqg` or `/duoguard`
 | Command | Description |
 |---|---|
 | `/dqg` | Show status & connected party peers running DuoQuestGuard |
+| `/dqg config` (or `/dqg options`) | Open the in-game Settings UI (toggle Escort-Guard, RestedXP Bridge, Popup Alarm, Duo Sync, Share Prompt, Sound, and reset banner position) |
 | `/dqg diff` | Show shared quests, quests only you have (with shareable flag), and quests only your partner has (noting ones you already completed) |
 | `/dqg sync now` | Force an immediate silent chunked quest sync with your party |
-| `/dqg test` | Preview the alert banner (drag it anywhere on screen to reposition) |
-| `/dqg sound` | Toggle alert sound effects on/off |
-| `/dqg sync` | Toggle non-escort duo quest pickup notifications on/off |
+| `/dqg test` | Preview the alert banner (drag it anywhere on screen — position is saved automatically) |
 | `/dqg escort <questID>` | Add or remove a custom quest ID to the Escort-Guard list |
 
 ## License

@@ -1,20 +1,22 @@
--- DuoQuestGuard v1.1.0: Silent two-way party quest-sync, real Escort Quest Guard & /dqg diff for WoW: Forever (1.60.1).
--- Uses only official hidden WoW Addon Messages (C_ChatInfo.SendAddonMessage on PARTY) — 100% invisible & ToS-safe.
--- Zero OnUpdate loops, zero taint/hooks on DialogueUI / Leatrix Plus / Questie / ForeverQuests / RXPGuides.
+-- DuoQuestGuard v1.3.0: Silent two-way party quest-sync, real Escort Quest Guard,
+-- RestedXP (RXPGuides) runtime pause/resume bridge, /dqg diff, and in-game Settings UI.
+-- 100% hidden PARTY addon messages (C_ChatInfo.SendAddonMessage), zero chat spam, 100% ToS-safe.
+-- Zero OnUpdate loops, zero file edits in other addons (survives all RestedXP & addon updates).
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
-local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, syncBuf = {}, lastSeen = time() }
+local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
 local myQuests = {}          -- [qid] = { title = "...", pushable = true/false }
-local activeEscortCheck = nil -- { qid = N, title = "...", responses = { [who] = "NEED"|"HAVE"|"DONE" } }
+local activeEscortCheck = nil -- { qid = N, title = "...", responses = { [who] = "NEED"|"HAVE"|"DONE" }, rxpPaused = bool, wasBlocked = bool }
+local escortTicker = nil
 local alertFrame = nil
+local configFrame = nil
 local hideTimer = nil
 local syncTimer = nil
 local lastEscortPing = 0
 local rxpBridgeActive = false
-local inAcceptConfirm = false
 
 local function safe(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -30,9 +32,14 @@ end
 
 local function ensureDB()
     DuoQuestGuardDB = DuoQuestGuardDB or {}
-    if DuoQuestGuardDB.sound == nil then DuoQuestGuardDB.sound = true end
+    if DuoQuestGuardDB.escortGuard == nil then DuoQuestGuardDB.escortGuard = true end
+    if DuoQuestGuardDB.rxpBridge == nil then DuoQuestGuardDB.rxpBridge = true end
+    if DuoQuestGuardDB.popupAlarm == nil then DuoQuestGuardDB.popupAlarm = true end
     if DuoQuestGuardDB.syncEnabled == nil then DuoQuestGuardDB.syncEnabled = true end
+    if DuoQuestGuardDB.sharePrompt == nil then DuoQuestGuardDB.sharePrompt = true end
+    if DuoQuestGuardDB.sound == nil then DuoQuestGuardDB.sound = true end
     DuoQuestGuardDB.customEscorts = DuoQuestGuardDB.customEscorts or {}
+    DuoQuestGuardDB.learnedEscortTitles = DuoQuestGuardDB.learnedEscortTitles or {}
     return DuoQuestGuardDB
 end
 
@@ -139,7 +146,7 @@ local function shareQuestByID(qid)
     end
 end
 
--- Returns per-party-member status map: [shortName] = { state = "READY"|"FAR"|"DEAD"|"COMBAT"|"OFFLINE" }
+-- Returns per-party-member status map: [shortName] = "READY"|"FAR"|"DEAD"|"COMBAT"|"OFFLINE"
 local function getPartyUnitsStatus()
     local out = {}
     local n = (GetNumSubgroupMembers and safe(GetNumSubgroupMembers)) or 0
@@ -168,22 +175,44 @@ local function getPartyUnitsStatus()
     return out
 end
 
+local function stopEscortTicker()
+    if escortTicker and escortTicker.Cancel then
+        escortTicker:Cancel()
+    end
+    escortTicker = nil
+end
+
 ---------------------------------------------------------------------------
--- Non-intrusive, movable Alert Banner (zero taint with DialogueUI/Questie)
+-- Non-intrusive, movable Alert Banner (position saved in DuoQuestGuardDB.pos)
 ---------------------------------------------------------------------------
+
+local function applyBannerPos(f)
+    local db = ensureDB()
+    f:ClearAllPoints()
+    if db.pos and db.pos.point and db.pos.x and db.pos.y then
+        f:SetPoint(db.pos.point, UIParent, db.pos.relPoint or db.pos.point, db.pos.x, db.pos.y)
+    else
+        f:SetPoint("TOP", UIParent, "TOP", 0, -135)
+    end
+end
 
 local function ensureBanner()
     if alertFrame then return alertFrame end
 
     local f = CreateFrame("Frame", "DuoQuestGuardBanner", UIParent, "BackdropTemplate")
-    f:SetSize(540, 86)
-    f:SetPoint("TOP", UIParent, "TOP", 0, -135)
+    f:SetSize(550, 88)
+    applyBannerPos(f)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", f.StartMoving)
-    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local p, _, rp, x, y = self:GetPoint()
+        local db = ensureDB()
+        db.pos = { point = p, relPoint = rp, x = math.floor(x + 0.5), y = math.floor(y + 0.5) }
+    end)
     f:Hide()
 
     if f.SetBackdrop then
@@ -203,7 +232,7 @@ local function ensureBanner()
 
     local body = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     body:SetPoint("TOPLEFT", 16, -34)
-    body:SetPoint("TOPRIGHT", -124, -34)
+    body:SetPoint("TOPRIGHT", -128, -34)
     body:SetJustifyH("LEFT")
     f.body = body
 
@@ -211,7 +240,7 @@ local function ensureBanner()
     closeBtn:SetPoint("TOPRIGHT", -2, -2)
 
     local actionBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    actionBtn:SetSize(100, 26)
+    actionBtn:SetSize(108, 26)
     actionBtn:SetPoint("BOTTOMRIGHT", -14, 12)
     actionBtn:Hide()
     f.actionBtn = actionBtn
@@ -255,7 +284,7 @@ local function showBanner(level, heading, text, durationSec, btnLabel, btnOnClic
     end
 end
 
--- Evaluate current activeEscortCheck against real party range + partner responses (NEED/HAVE/DONE)
+-- Evaluate current activeEscortCheck against real party range + confirmed partner responses (NEED/HAVE/DONE)
 local function renderEscortCheckBanner(playAudio)
     if not activeEscortCheck then return end
     local qid = activeEscortCheck.qid
@@ -269,13 +298,14 @@ local function renderEscortCheckBanner(playAudio)
 
     for name, ustate in pairs(unitStates) do
         local resp = responses[name]
-        -- If partner explicitly replied DONE or HAVE, they do NOT block us!
-        if resp == "DONE" then
+        local ps = partnerState[name]
+        local knownDone = (resp == "DONE") or (ps and ps.completed and qid > 0 and ps.completed[qid])
+        local knownHave = (resp == "HAVE") or (ps and ps.quests and qid > 0 and ps.quests[qid])
+        if knownDone then
             skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (already done)"
-        elseif resp == "HAVE" or (partnerState[name] and partnerState[name].quests and partnerState[name].quests[qid]) then
+        elseif knownHave then
             skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (already has quest)"
         else
-            -- Partner needs the quest (confirmed NEED or doesn't have addon yet -> play safe!)
             if ustate == "READY" then
                 readyNeed[#readyNeed + 1] = name
             else
@@ -284,45 +314,63 @@ local function renderEscortCheckBanner(playAudio)
         end
     end
 
+    local rxpTag = activeEscortCheck.rxpPaused and " [RXP paused]" or ""
     if #blockers > 0 then
+        activeEscortCheck.wasBlocked = true
         if playAudio then playAlertSound(true) end
         showBanner(
             "warn",
-            "HOLD ON! ESCORT QUEST: " .. title,
+            "HOLD ON! ESCORT QUEST" .. rxpTag .. ": " .. title,
             "WAIT FOR: " .. table.concat(blockers, ", ") .. " — Do not click Accept yet!",
-            15
+            0 -- stays visible until partner arrives or dialog closes
         )
     elseif #readyNeed > 0 then
-        if playAudio then playAlertSound(false) end
+        local justUnblocked = activeEscortCheck.wasBlocked
+        activeEscortCheck.wasBlocked = false
+        if playAudio or justUnblocked then playAlertSound(false) end
         showBanner(
             "ok",
             "ESCORT READY: " .. title,
-            "Nearby & needs quest: " .. table.concat(readyNeed, ", ") .. " — Safe to click Accept!",
-            9
+            "Nearby & needs quest: " .. table.concat(readyNeed, ", ") .. " — Safe to Accept!",
+            12,
+            "Accept Quest",
+            function()
+                if AcceptQuest then safe(AcceptQuest) end
+            end
         )
     elseif #skippedDoneOrHave > 0 then
+        activeEscortCheck.wasBlocked = false
         if playAudio then playAlertSound(false) end
         showBanner(
             "ok",
             "ESCORT CLEAR: " .. title,
             "No need to wait (" .. table.concat(skippedDoneOrHave, ", ") .. ").",
-            7
+            8,
+            "Accept Quest",
+            function()
+                if AcceptQuest then safe(AcceptQuest) end
+            end
         )
+    end
+end
+
+local function startEscortRangeTicker()
+    stopEscortTicker()
+    if C_Timer and C_Timer.NewTicker then
+        -- Lightweight 1s live check ONLY while an escort dialog is open so initiator sees instant green "READY" when partner walks up!
+        escortTicker = C_Timer.NewTicker(1.0, function()
+            if not activeEscortCheck or not inParty() then
+                stopEscortTicker()
+                return
+            end
+            renderEscortCheckBanner(false)
+        end)
     end
 end
 
 ---------------------------------------------------------------------------
 -- Silent Chunked Party Sync Protocol (PREFIX = "DQG1")
 ---------------------------------------------------------------------------
--- Messages:
---   PING                           -> request full quest sync
---   SY|<idx>|<tot>|<id1>,<id2>,... -> chunked full list of active quest IDs (never truncated!)
---   ACC|<qid>|<pushable>|<title>   -> player accepted a non-escort quest
---   NEED_SHARE|<qid>|<title>       -> partner confirms they lack quest & haven't completed it -> show Share btn!
---   DONE|<qid>                     -> player turned in / completed a quest
---   ESC_CHK|<qid>|<title>          -> player opened an escort quest dialog; asks party NEED/HAVE/DONE
---   ESC_RES|<qid>|<NEED|HAVE|DONE> -> partner's real-time reply to ESC_CHK
---   ESC_GO|<qid>|<title>           -> player accepted an escort quest
 
 local function broadcastQuestList()
     if not inParty() then return end
@@ -330,10 +378,7 @@ local function broadcastQuestList()
     for qid in pairs(myQuests) do
         ids[#ids + 1] = tostring(qid)
     end
-    -- Split into <= 200-char chunks so 30+ quests never get truncated
-    local chunks = {}
-    local cur = {}
-    local curLen = 0
+    local chunks, cur, curLen = {}, {}, 0
     for _, s in ipairs(ids) do
         if curLen + #s + 1 > 190 and #cur > 0 then
             chunks[#chunks + 1] = table.concat(cur, ",")
@@ -374,8 +419,9 @@ local function handleAddonMessage(sender, msg)
     if who == "" or who == me then return end
 
     local cmd, rest = msg:match("^([^|]+)|?(.*)$")
-    partnerState[who] = partnerState[who] or { quests = {}, syncBuf = {} }
+    partnerState[who] = partnerState[who] or { quests = {}, completed = {}, syncBuf = {} }
     partnerState[who].lastSeen = time()
+    local db = ensureDB()
 
     if cmd == "PING" then
         scanMyQuests()
@@ -384,9 +430,7 @@ local function handleAddonMessage(sender, msg)
     elseif cmd == "SY" then
         local idxStr, totStr, listStr = rest:match("^(%d+)|(%d+)|(.*)$")
         local idx, tot = tonumber(idxStr) or 1, tonumber(totStr) or 1
-        if idx == 1 then
-            partnerState[who].syncBuf = {}
-        end
+        if idx == 1 then partnerState[who].syncBuf = {} end
         partnerState[who].syncBuf[idx] = listStr or ""
         if idx >= tot then
             local q = {}
@@ -403,8 +447,14 @@ local function handleAddonMessage(sender, msg)
 
     elseif cmd == "DONE" then
         local qid = tonumber(rest) or 0
-        if qid > 0 and partnerState[who].quests then
+        if qid > 0 then
             partnerState[who].quests[qid] = nil
+            partnerState[who].completed[qid] = true
+        end
+
+    elseif cmd == "LEARN_ESC" then
+        if rest and rest ~= "" then
+            ns.LearnEscortTitle(rest)
         end
 
     elseif cmd == "ESC_CHK" then
@@ -418,9 +468,8 @@ local function handleAddonMessage(sender, msg)
         elseif isQuestCompleted(qid) then
             status = "DONE"
         end
-        -- Reply immediately so opener gets exact real-time status!
         sendParty(string.format("ESC_RES|%d|%s", qid, status))
-        if status == "NEED" then
+        if db.escortGuard and status == "NEED" then
             playAlertSound(true)
             showBanner(
                 "alert",
@@ -433,9 +482,13 @@ local function handleAddonMessage(sender, msg)
     elseif cmd == "ESC_RES" then
         local qidStr, status = rest:match("^(%d+)|(%u+)$")
         local qid = tonumber(qidStr) or 0
+        if status == "DONE" and qid > 0 then
+            partnerState[who].completed[qid] = true
+        elseif status == "HAVE" and qid > 0 then
+            partnerState[who].quests[qid] = true
+        end
         if activeEscortCheck and activeEscortCheck.qid == qid and status then
             activeEscortCheck.responses[who] = status
-            -- Re-evaluate banner silently with real confirmed partner status!
             renderEscortCheckBanner(false)
         end
 
@@ -444,13 +497,17 @@ local function handleAddonMessage(sender, msg)
         local qid = tonumber(qidStr) or 0
         title = (title and title ~= "" and title) or getQuestTitleByID(qid)
         scanMyQuests()
-        if not myQuests[qid] and not isQuestCompleted(qid) then
+        if db.popupAlarm and not myQuests[qid] and not isQuestCompleted(qid) then
             playAlertSound(true)
             showBanner(
                 "alert",
                 who .. " STARTED ESCORT!",
                 string.format("[%s] — Click ACCEPT on the quest popup right now!", title),
-                16
+                16,
+                "Accept Escort",
+                function()
+                    if ConfirmAcceptQuest then safe(ConfirmAcceptQuest) end
+                end
             )
         end
 
@@ -460,11 +517,9 @@ local function handleAddonMessage(sender, msg)
         if qid > 0 then
             partnerState[who].quests[qid] = true
             scanMyQuests()
-            local db = ensureDB()
             if db.syncEnabled and not myQuests[qid] and not isQuestCompleted(qid) then
                 title = (title and title ~= "" and title) or getQuestTitleByID(qid)
                 if pushStr == "1" then
-                    -- Tell the picker we actually need & haven't completed it so they get a 1-click Share button!
                     sendParty(string.format("NEED_SHARE|%d|%s", qid, title:sub(1, 80)))
                     playAlertSound(false)
                     showBanner(
@@ -488,7 +543,7 @@ local function handleAddonMessage(sender, msg)
     elseif cmd == "NEED_SHARE" then
         local qidStr, title = rest:match("^(%d+)|(.*)$")
         local qid = tonumber(qidStr) or 0
-        if qid > 0 and myQuests[qid] and myQuests[qid].pushable then
+        if db.sharePrompt and qid > 0 and myQuests[qid] and myQuests[qid].pushable then
             title = (title and title ~= "" and title) or getQuestTitleByID(qid)
             playAlertSound(false)
             showBanner(
@@ -504,25 +559,45 @@ local function handleAddonMessage(sender, msg)
 end
 
 ---------------------------------------------------------------------------
--- RestedXP (RXPGuides) Runtime Safety Bridge (zero files modified in RXPGuides!)
--- Survives 100% of RestedXP app & guide updates.
+-- RestedXP (RXPGuides) Runtime Pause/Resume Bridge
+-- Verified against RXPGuides.lua:
+--   - QUEST_DETAIL calls addon.QuestAutoAccept(id)   [number!] -> AcceptQuest()
+--   - QUEST_ACCEPT_CONFIRM calls addon.QuestAutoAccept(arg2) [string title!] -> ConfirmAcceptQuest()
+-- We ONLY pause when initiating (number id in QUEST_DETAIL, never QUEST_ACCEPT_CONFIRM on receiver!),
+-- and resume is automatic as soon as partner is READY or already DONE/HAVE.
 ---------------------------------------------------------------------------
 
-local function shouldPauseAutoAcceptForEscort(titleOrId)
-    if not inParty() or inAcceptConfirm then
+local function shouldPauseRXPForEscort(titleOrId)
+    local db = ensureDB()
+    if not db.escortGuard or not db.rxpBridge or not inParty() then
         return false
     end
-    local qid = tonumber(titleOrId) or (GetQuestID and safe(GetQuestID)) or 0
-    local title = (type(titleOrId) == "string" and titleOrId) or (GetTitleText and safe(GetTitleText)) or ""
+    -- NEVER block receiver's QUEST_ACCEPT_CONFIRM (which passes string title, or shows QUEST_ACCEPT popup)!
+    if StaticPopup_Visible and safe(StaticPopup_Visible, "QUEST_ACCEPT") then
+        return false
+    end
+    if type(titleOrId) ~= "number" then
+        return false
+    end
+    local qid = titleOrId
+    local curQid = (GetQuestID and safe(GetQuestID)) or 0
+    -- Only pause at QUEST_DETAIL (right before AcceptQuest); let GOSSIP_SHOW open the dialog so user sees it!
+    if curQid == 0 or curQid ~= qid then
+        return false
+    end
+
+    local title = (GetTitleText and safe(GetTitleText)) or ""
     local qtext = (GetQuestText and safe(GetQuestText)) or ""
     if not ns.IsEscortQuest(qid, title, qtext) then
         return false
     end
-    -- Check if any party member is not READY and does not already have this quest
+
     local unitStates = getPartyUnitsStatus()
     for name, ustate in pairs(unitStates) do
-        local alreadyHas = partnerState[name] and partnerState[name].quests and qid > 0 and partnerState[name].quests[qid]
-        if not alreadyHas and ustate ~= "READY" then
+        local ps = partnerState[name]
+        local alreadyDone = ps and ps.completed and ps.completed[qid]
+        local alreadyHas = ps and ps.quests and ps.quests[qid]
+        if not alreadyDone and not alreadyHas and ustate ~= "READY" then
             return true, name, ustate
         end
     end
@@ -538,24 +613,20 @@ local function installRXPBridge()
             rxp = safe(ace.GetAddon, ace, "RXPGuides", true)
         end
     end
-    if not rxp and type(_G.RXPGuides) == "table" then
-        rxp = _G.RXPGuides
-    end
     if type(rxp) ~= "table" or type(rxp.QuestAutoAccept) ~= "function" then
         return
     end
     local origAutoAccept = rxp.QuestAutoAccept
     rxp.QuestAutoAccept = function(titleOrId, ...)
-        local pause, who, state = shouldPauseAutoAcceptForEscort(titleOrId)
+        local pause = shouldPauseRXPForEscort(titleOrId)
         if pause then
-            local title = (GetTitleText and safe(GetTitleText)) or tostring(titleOrId)
-            playAlertSound(true)
-            showBanner(
-                "warn",
-                "RXP AUTO-ACCEPT PAUSED! ESCORT: " .. title,
-                string.format("WAIT FOR: %s (%s) — RestedXP was stopped from auto-starting this escort!", who, state),
-                15
-            )
+            if activeEscortCheck then
+                activeEscortCheck.rxpPaused = true
+            else
+                local qid = tonumber(titleOrId) or 0
+                local title = (GetTitleText and safe(GetTitleText)) or getQuestTitleByID(qid)
+                activeEscortCheck = { qid = qid, title = title, responses = {}, rxpPaused = true, wasBlocked = true }
+            end
             return false
         end
         return origAutoAccept(titleOrId, ...)
@@ -584,6 +655,8 @@ for _, ev in ipairs(EVENTS) do
 end
 
 frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
+    local db = ensureDB()
+
     if event == "PLAYER_ENTERING_WORLD" then
         if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
             safe(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
@@ -603,6 +676,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         else
             partnerState = {}
             activeEscortCheck = nil
+            stopEscortTicker()
         end
     elseif event == "QUEST_LOG_UPDATE" then
         scheduleQuestSync()
@@ -611,33 +685,40 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             handleAddonMessage(arg4, arg2 or "")
         end
     elseif event == "QUEST_DETAIL" then
-        if not inParty() then return end
+        if not db.escortGuard or not inParty() then return end
         local qid = (GetQuestID and safe(GetQuestID)) or 0
         local title = (GetTitleText and safe(GetTitleText)) or ""
         local qtext = (GetQuestText and safe(GetQuestText)) or ""
-        local isEscort = ns.IsEscortQuest(qid, title, qtext)
-        if isEscort then
-            activeEscortCheck = { qid = qid, title = title, responses = {} }
+        if ns.IsEscortQuest(qid, title, qtext) then
+            local alreadyPaused = activeEscortCheck and activeEscortCheck.qid == qid and activeEscortCheck.rxpPaused
+            activeEscortCheck = {
+                qid = qid,
+                title = title,
+                responses = {},
+                rxpPaused = alreadyPaused and true or false,
+                wasBlocked = false,
+            }
             local now = GetTime()
             if now - lastEscortPing > 3 then
                 lastEscortPing = now
                 sendParty(string.format("ESC_CHK|%d|%s", qid, title:sub(1, 80)))
             end
             renderEscortCheckBanner(true)
+            startEscortRangeTicker()
         else
             activeEscortCheck = nil
+            stopEscortTicker()
         end
     elseif event == "QUEST_ACCEPTED" then
         local qid = tonumber(arg2) or tonumber(arg1) or 0
         scanMyQuests()
+        stopEscortTicker()
+        activeEscortCheck = nil
         if not inParty() or qid <= 0 then return end
         local qinfo = myQuests[qid]
         local title = (qinfo and qinfo.title) or getQuestTitleByID(qid)
         local pushable = (qinfo and qinfo.pushable) and 1 or 0
-        local isEscort = ns.IsEscortQuest(qid, title, "")
-
-        if isEscort then
-            activeEscortCheck = nil
+        if ns.IsEscortQuest(qid, title, "") then
             sendParty(string.format("ESC_GO|%d|%s", qid, title:sub(1, 80)))
         else
             sendParty(string.format("ACC|%d|%d|%s", qid, pushable, title:sub(1, 80)))
@@ -649,28 +730,34 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         end
         scheduleQuestSync()
     elseif event == "QUEST_ACCEPT_CONFIRM" then
-        inAcceptConfirm = true
-        if C_Timer and C_Timer.After then
-            C_Timer.After(1.0, function() inAcceptConfirm = false end)
-        else
-            inAcceptConfirm = false
-        end
+        -- Auto-learn any new WoW: Forever escort quest title triggered by WoW itself!
         local starter = arg1 or "Partner"
         local title = arg2 or "Escort Quest"
-        playAlertSound(true)
-        showBanner(
-            "alert",
-            "ESCORT STARTED BY " .. shortName(starter):upper() .. "!",
-            string.format("[%s] — Click ACCEPT on the quest popup now so you don't miss it!", title),
-            18
-        )
+        ns.LearnEscortTitle(title)
+        if inParty() then
+            sendParty("LEARN_ESC|" .. title:sub(1, 100))
+        end
+        if db.popupAlarm then
+            playAlertSound(true)
+            showBanner(
+                "alert",
+                "ESCORT STARTED BY " .. shortName(starter):upper() .. "!",
+                string.format("[%s] — Click ACCEPT now so you don't miss it!", title),
+                18,
+                "Accept Escort",
+                function()
+                    if ConfirmAcceptQuest then safe(ConfirmAcceptQuest) end
+                end
+            )
+        end
     elseif event == "QUEST_FINISHED" then
         activeEscortCheck = nil
+        stopEscortTicker()
     end
 end)
 
 ---------------------------------------------------------------------------
--- Slash Commands: /dqg
+-- Quest Diff & In-Game Settings UI (/dqg config)
 ---------------------------------------------------------------------------
 
 local function printQuestDiff()
@@ -713,6 +800,110 @@ local function printQuestDiff()
     end
 end
 
+local function showConfigWindow()
+    local db = ensureDB()
+    if not configFrame then
+        local f = CreateFrame("Frame", "DuoQuestGuardConfigFrame", UIParent, "BackdropTemplate")
+        f:SetSize(420, 340)
+        f:SetPoint("CENTER")
+        f:SetFrameStrata("DIALOG")
+        f:SetMovable(true)
+        f:EnableMouse(true)
+        f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", f.StopMovingOrSizing)
+        if f.SetBackdrop then
+            f:SetBackdrop({
+                bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+                tile = true, tileSize = 32, edgeSize = 16,
+                insets = { left = 4, right = 4, top = 4, bottom = 4 },
+            })
+        end
+
+        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+        title:SetPoint("TOP", 0, -14)
+        title:SetText("DuoQuestGuard v1.3.0 — Settings")
+
+        local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+        closeBtn:SetPoint("TOPRIGHT", -4, -4)
+
+        local checks = {
+            { key = "escortGuard", label = "Escort-Guard (check partner range & status before Accept)" },
+            { key = "rxpBridge",   label = "RestedXP Bridge (pause RXP auto-accept on escorts if partner not ready)" },
+            { key = "popupAlarm",  label = "Escort-Popup Alarm (gold banner + Accept button on partner start)" },
+            { key = "syncEnabled", label = "Duo Quest-Sync (notify when partner takes a quest you lack)" },
+            { key = "sharePrompt", label = "1-Click Share Prompt (only when partner confirms NEED_SHARE)" },
+            { key = "sound",       label = "Sound Alerts" },
+        }
+
+        f.boxes = {}
+        for i, item in ipairs(checks) do
+            local cb = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
+            cb:SetPoint("TOPLEFT", 18, -42 - (i - 1) * 32)
+            local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            lbl:SetPoint("LEFT", cb, "RIGHT", 4, 0)
+            lbl:SetWidth(345)
+            lbl:SetJustifyH("LEFT")
+            lbl:SetText(item.label)
+            cb:SetScript("OnClick", function(self)
+                ensureDB()[item.key] = self:GetChecked() and true or false
+            end)
+            f.boxes[item.key] = cb
+        end
+
+        local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        statusText:SetPoint("TOPLEFT", 22, -242)
+        statusText:SetPoint("TOPRIGHT", -22, -242)
+        statusText:SetJustifyH("LEFT")
+        f.statusText = statusText
+
+        local function makeBtn(label, x, y, w, fn)
+            local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+            b:SetSize(w, 24)
+            b:SetPoint("BOTTOMLEFT", x, y)
+            b:SetText(label)
+            b:SetScript("OnClick", fn)
+            return b
+        end
+
+        makeBtn("Test Banner", 18, 48, 120, function()
+            playAlertSound(true)
+            showBanner("warn", "HOLD ON! ESCORT QUEST: Rescue OOX-17/TN!", "WAIT FOR: Partner (FAR) — Drag banner to reposition.", 10, "Accept Quest", function() end)
+        end)
+        makeBtn("Quest Diff", 148, 48, 120, printQuestDiff)
+        makeBtn("Sync Now", 278, 48, 120, function()
+            scanMyQuests()
+            sendParty("PING")
+            broadcastQuestList()
+            print("|cff00ff99[DuoQuestGuard]|r Triggered silent party quest sync.")
+        end)
+        makeBtn("Reset Banner Pos", 18, 16, 140, function()
+            ensureDB().pos = nil
+            if alertFrame then applyBannerPos(alertFrame) end
+            print("|cff00ff99[DuoQuestGuard]|r Banner position reset to top-center.")
+        end)
+
+        configFrame = f
+    end
+
+    for k, cb in pairs(configFrame.boxes) do
+        cb:SetChecked(db[k] and true or false)
+    end
+    local peers = {}
+    for who in pairs(partnerState) do peers[#peers + 1] = who end
+    configFrame.statusText:SetText(string.format(
+        "RestedXP Bridge: %s | Connected peers: %s",
+        rxpBridgeActive and "|cff00ff00ACTIVE|r" or "|cffaaaaaaNot loaded|r",
+        #peers > 0 and table.concat(peers, ", ") or "none"
+    ))
+    configFrame:Show()
+end
+
+---------------------------------------------------------------------------
+-- Slash Commands: /dqg
+---------------------------------------------------------------------------
+
 SLASH_DUOQUESTGUARD1 = "/dqg"
 SLASH_DUOQUESTGUARD2 = "/duoguard"
 SlashCmdList["DUOQUESTGUARD"] = function(msg)
@@ -722,7 +913,9 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
     arg = arg or ""
     local db = ensureDB()
 
-    if cmd == "diff" then
+    if cmd == "config" or cmd == "options" or cmd == "settings" then
+        showConfigWindow()
+    elseif cmd == "diff" then
         printQuestDiff()
     elseif cmd == "sync" and arg == "now" then
         scanMyQuests()
@@ -751,18 +944,19 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
             "HOLD ON! ESCORT QUEST: Rescue OOX-17/TN!",
             "WAIT FOR: Partner (FAR) — Do not click Accept yet! (Drag banner to reposition)",
             10,
-            "Test Share",
+            "Accept Quest",
             function() print("|cff00ff99[DuoQuestGuard]|r Test button clicked!") end
         )
     else
         local peers = {}
         for who in pairs(partnerState) do peers[#peers + 1] = who end
-        print("|cff00ff99[DuoQuestGuard v1.2.0]|r Commands: /dqg diff | /dqg sync now | /dqg test | /dqg sound | /dqg sync | /dqg escort <questID>")
-        print(string.format("  Sound=%s | SyncNotifs=%s | RestedXP Bridge=%s | Connected peers: %s",
-            db.sound and "ON" or "OFF",
-            db.syncEnabled and "ON" or "OFF",
+        print("|cff00ff99[DuoQuestGuard v1.3.0]|r Commands: /dqg config | /dqg diff | /dqg sync now | /dqg test | /dqg escort <questID>")
+        print(string.format("  EscortGuard=%s | RXPBridge=%s (%s) | Sound=%s | Peers: %s",
+            db.escortGuard and "ON" or "OFF",
+            db.rxpBridge and "ON" or "OFF",
             rxpBridgeActive and "ACTIVE" or "not loaded",
-            #peers > 0 and table.concat(peers, ", ") or "none (join a party with another DuoQuestGuard user)"
+            db.sound and "ON" or "OFF",
+            #peers > 0 and table.concat(peers, ", ") or "none"
         ))
     end
 end

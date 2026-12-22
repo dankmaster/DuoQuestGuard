@@ -1,5 +1,4 @@
--- Known Classic & WoW: Forever Escort Quest IDs + smart text heuristic fallback.
--- Any quest matching an ID here OR matching escort text patterns triggers Escort-Guard.
+-- Known Classic & WoW: Forever Escort Quest IDs + smart text heuristics + auto-learned escorts.
 
 local _, ns = ...
 
@@ -58,7 +57,7 @@ ns.ESCORT_QUESTS = {
     [6482] = "Freedom to Ruul",
     [6523] = "Protect Kaya",
     [6544] = "Torek's Assault",
-    -- OOX Chickens & Tanaris / Hinterlands / High-level
+    -- OOX Chickens & High-level
     [648]  = "Rescue OOX-17/TN!",
     [836]  = "Rescue OOX-09/HL!",
     [6624] = "Triage",
@@ -86,12 +85,26 @@ ns.ESCORT_PATTERNS = {
     "watch my back",
 }
 
+function ns.LearnEscortTitle(title)
+    if type(title) ~= "string" or title == "" then return end
+    DuoQuestGuardDB = DuoQuestGuardDB or {}
+    DuoQuestGuardDB.learnedEscortTitles = DuoQuestGuardDB.learnedEscortTitles or {}
+    DuoQuestGuardDB.learnedEscortTitles[title:lower()] = true
+end
+
 function ns.IsEscortQuest(questID, title, questText)
-    if questID and ns.ESCORT_QUESTS[questID] then
+    if questID and questID > 0 and ns.ESCORT_QUESTS[questID] then
         return true, "known-id"
     end
-    if DuoQuestGuardDB and DuoQuestGuardDB.customEscorts and questID and DuoQuestGuardDB.customEscorts[questID] then
-        return true, "custom-id"
+    if DuoQuestGuardDB then
+        if DuoQuestGuardDB.customEscorts and questID and questID > 0 and DuoQuestGuardDB.customEscorts[questID] then
+            return true, "custom-id"
+        end
+        if DuoQuestGuardDB.learnedEscortTitles and type(title) == "string" and title ~= "" then
+            if DuoQuestGuardDB.learnedEscortTitles[title:lower()] then
+                return true, "learned-title"
+            end
+        end
     end
     local hay = ((title or "") .. " " .. (questText or "")):lower()
     if hay ~= "" then
