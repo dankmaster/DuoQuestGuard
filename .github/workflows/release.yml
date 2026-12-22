@@ -1,0 +1,25 @@
+name: Release DuoQuestGuard
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package DuoQuestGuard.zip
+        run: |
+          mkdir -p dist/DuoQuestGuard
+          cp DuoQuestGuard.toc EscortData.lua DuoQuestGuard.lua README.md LICENSE dist/DuoQuestGuard/
+          cd dist && zip -r ../DuoQuestGuard.zip DuoQuestGuard/
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DuoQuestGuard.zip
+          generate_release_notes: true

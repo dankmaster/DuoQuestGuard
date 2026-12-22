@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: DuoQuestGuard
+## Notes: Silent party quest-sync & Escort Quest guard for duos in WoW: Forever. Zero chat spam, 100% compatible with DialogueUI, Questie & Leatrix Plus.
+## Author: dankmaster
+## Version: 1.0.0
+## X-Website: https://github.com/dankmaster/DuoQuestGuard
+## SavedVariables: DuoQuestGuardDB
+
+EscortData.lua
+DuoQuestGuard.lua

@@ -1,0 +1,56 @@
+# DuoQuestGuard
+
+**DuoQuestGuard** is a lightweight, 100% ToS-safe, silent party quest-sync and **Escort Quest Guard** addon for **World of Warcraft: Forever** (`_forever_`, Interface `16001`).
+
+Built for duos and small groups who never want to accidentally start an escort quest while their partner is out of range, miss an escort popup, or forget to share a quest.
+
+---
+
+## Features
+
+1. **Escort-Guard (Before Anyone Clicks Accept):**
+   - Recognizes 60+ Classic & WoW: Forever escort quests by ID **plus** smart text heuristics for newly added Forever escort quests (and custom IDs via `/dqg escort <questID>`).
+   - When you open an escort quest at an NPC while in a party, it checks if your partner is **within range**, **alive**, and **out of combat**:
+     - **Red warning banner + sound** if your partner is too far / dead / in combat.
+     - **Green ready banner** if everyone is right next to you.
+     - Simultaneously sends a silent ping to your partner's screen telling them to get close before you click Accept.
+2. **Escort-Popup Alarm (`QUEST_ACCEPT_CONFIRM`):**
+   - When your partner starts an escort quest, displays a prominent **gold alarm banner + sound** so you never miss WoW's small default escort accept popup.
+3. **Silent Real-Time Duo Quest-Sync:**
+   - Silently syncs active quest IDs between party members using WoW's official hidden addon channel (`C_ChatInfo.SendAddonMessage` on `PARTY`).
+   - When your partner picks up a quest you don't have (and haven't already completed), shows a clean notification — and offers the picker a **1-click "Share Quest"** button for shareable quests.
+4. **100% Compatible & Ban-Safe:**
+   - **Zero chat spam** — uses hidden addon messages only (never prints to `/party` or `/say`).
+   - **Zero taint / zero frame conflicts** — does not hook or overwrite `DialogueUI`, `Leatrix Plus`, `Questie`, `ForeverQuests`, or `RXPGuides`.
+   - **Zero automation / zero `OnUpdate` loops** — 100% official WoW APIs, all actions (like clicking Share) are manual user clicks.
+
+---
+
+## Installation
+
+1. Download **`DuoQuestGuard.zip`** from the [Latest Release](https://github.com/dankmaster/DuoQuestGuard/releases/latest).
+2. Extract it into your WoW: Forever AddOns folder so you have:
+   ```text
+   <WoW Folder>/_forever_/Interface/AddOns/DuoQuestGuard/DuoQuestGuard.toc
+   <WoW Folder>/_forever_/Interface/AddOns/DuoQuestGuard/EscortData.lua
+   <WoW Folder>/_forever_/Interface/AddOns/DuoQuestGuard/DuoQuestGuard.lua
+   ```
+3. Restart WoW: Forever once and enable **DuoQuestGuard** in the AddOns menu. Both players in the duo should install it for full two-way sync (though Escort-Guard and `QUEST_ACCEPT_CONFIRM` alarms also work even if only one player has it!).
+
+---
+
+## Slash Commands
+
+Aliases: `/dqg` or `/duoguard`
+
+| Command | Description |
+|---|---|
+| `/dqg` | Show status & connected party peers running DuoQuestGuard |
+| `/dqg test` | Preview the alert banner (drag it anywhere on screen to reposition) |
+| `/dqg sound` | Toggle alert sound effects on/off |
+| `/dqg sync` | Toggle non-escort duo quest pickup notifications on/off |
+| `/dqg escort <questID>` | Add or remove a custom quest ID to the Escort-Guard list |
+
+## License
+
+MIT — see [LICENSE](LICENSE).
