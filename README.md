@@ -46,6 +46,8 @@ Aliases: `/dqg` or `/duoguard`
 | Command | Description |
 |---|---|
 | `/dqg` | Show status & connected party peers running DuoQuestGuard |
+| `/dqg diff` | Show shared quests, quests only you have (with shareable flag), and quests only your partner has (noting ones you already completed) |
+| `/dqg sync now` | Force an immediate silent chunked quest sync with your party |
 | `/dqg test` | Preview the alert banner (drag it anywhere on screen to reposition) |
 | `/dqg sound` | Toggle alert sound effects on/off |
 | `/dqg sync` | Toggle non-escort duo quest pickup notifications on/off |
