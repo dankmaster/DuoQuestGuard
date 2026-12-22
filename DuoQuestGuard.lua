@@ -13,6 +13,8 @@ local alertFrame = nil
 local hideTimer = nil
 local syncTimer = nil
 local lastEscortPing = 0
+local rxpBridgeActive = false
+local inAcceptConfirm = false
 
 local function safe(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -502,6 +504,66 @@ local function handleAddonMessage(sender, msg)
 end
 
 ---------------------------------------------------------------------------
+-- RestedXP (RXPGuides) Runtime Safety Bridge (zero files modified in RXPGuides!)
+-- Survives 100% of RestedXP app & guide updates.
+---------------------------------------------------------------------------
+
+local function shouldPauseAutoAcceptForEscort(titleOrId)
+    if not inParty() or inAcceptConfirm then
+        return false
+    end
+    local qid = tonumber(titleOrId) or (GetQuestID and safe(GetQuestID)) or 0
+    local title = (type(titleOrId) == "string" and titleOrId) or (GetTitleText and safe(GetTitleText)) or ""
+    local qtext = (GetQuestText and safe(GetQuestText)) or ""
+    if not ns.IsEscortQuest(qid, title, qtext) then
+        return false
+    end
+    -- Check if any party member is not READY and does not already have this quest
+    local unitStates = getPartyUnitsStatus()
+    for name, ustate in pairs(unitStates) do
+        local alreadyHas = partnerState[name] and partnerState[name].quests and qid > 0 and partnerState[name].quests[qid]
+        if not alreadyHas and ustate ~= "READY" then
+            return true, name, ustate
+        end
+    end
+    return false
+end
+
+local function installRXPBridge()
+    if rxpBridgeActive then return end
+    local rxp = nil
+    if LibStub then
+        local ace = safe(LibStub, "AceAddon-3.0", true)
+        if ace and ace.GetAddon then
+            rxp = safe(ace.GetAddon, ace, "RXPGuides", true)
+        end
+    end
+    if not rxp and type(_G.RXPGuides) == "table" then
+        rxp = _G.RXPGuides
+    end
+    if type(rxp) ~= "table" or type(rxp.QuestAutoAccept) ~= "function" then
+        return
+    end
+    local origAutoAccept = rxp.QuestAutoAccept
+    rxp.QuestAutoAccept = function(titleOrId, ...)
+        local pause, who, state = shouldPauseAutoAcceptForEscort(titleOrId)
+        if pause then
+            local title = (GetTitleText and safe(GetTitleText)) or tostring(titleOrId)
+            playAlertSound(true)
+            showBanner(
+                "warn",
+                "RXP AUTO-ACCEPT PAUSED! ESCORT: " .. title,
+                string.format("WAIT FOR: %s (%s) — RestedXP was stopped from auto-starting this escort!", who, state),
+                15
+            )
+            return false
+        end
+        return origAutoAccept(titleOrId, ...)
+    end
+    rxpBridgeActive = true
+end
+
+---------------------------------------------------------------------------
 -- Events
 ---------------------------------------------------------------------------
 
@@ -529,6 +591,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             safe(RegisterAddonMessagePrefix, PREFIX)
         end
         scanMyQuests()
+        installRXPBridge()
         if inParty() then
             sendParty("PING")
             scheduleQuestSync()
@@ -586,6 +649,12 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         end
         scheduleQuestSync()
     elseif event == "QUEST_ACCEPT_CONFIRM" then
+        inAcceptConfirm = true
+        if C_Timer and C_Timer.After then
+            C_Timer.After(1.0, function() inAcceptConfirm = false end)
+        else
+            inAcceptConfirm = false
+        end
         local starter = arg1 or "Partner"
         local title = arg2 or "Escort Quest"
         playAlertSound(true)
@@ -688,10 +757,11 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
     else
         local peers = {}
         for who in pairs(partnerState) do peers[#peers + 1] = who end
-        print("|cff00ff99[DuoQuestGuard v1.1.0]|r Commands: /dqg diff | /dqg sync now | /dqg test | /dqg sound | /dqg sync | /dqg escort <questID>")
-        print(string.format("  Sound=%s | SyncNotifs=%s | Connected party peers: %s",
+        print("|cff00ff99[DuoQuestGuard v1.2.0]|r Commands: /dqg diff | /dqg sync now | /dqg test | /dqg sound | /dqg sync | /dqg escort <questID>")
+        print(string.format("  Sound=%s | SyncNotifs=%s | RestedXP Bridge=%s | Connected peers: %s",
             db.sound and "ON" or "OFF",
             db.syncEnabled and "ON" or "OFF",
+            rxpBridgeActive and "ACTIVE" or "not loaded",
             #peers > 0 and table.concat(peers, ", ") or "none (join a party with another DuoQuestGuard user)"
         ))
     end

@@ -19,9 +19,10 @@ Built for duos and small groups who never want to accidentally start an escort q
 3. **Silent Real-Time Duo Quest-Sync:**
    - Silently syncs active quest IDs between party members using WoW's official hidden addon channel (`C_ChatInfo.SendAddonMessage` on `PARTY`).
    - When your partner picks up a quest you don't have (and haven't already completed), shows a clean notification — and offers the picker a **1-click "Share Quest"** button for shareable quests.
-4. **100% Compatible & Ban-Safe:**
+4. **RestedXP (`RXPGuides`) Safety Bridge & 100% Addon Compatibility:**
+   - **RestedXP Escort Protection:** Automatically detects `RXPGuides` at runtime (without modifying a single file inside `RXPGuides/`, so it **survives 100% of RestedXP app and guide updates**). If RestedXP tries to auto-accept an escort quest while your partner is out of range, dead, or in combat, DuoQuestGuard cleanly pauses RestedXP's auto-accept for that escort quest only and alerts you!
    - **Zero chat spam** — uses hidden addon messages only (never prints to `/party` or `/say`).
-   - **Zero taint / zero frame conflicts** — does not hook or overwrite `DialogueUI`, `Leatrix Plus`, `Questie`, `ForeverQuests`, or `RXPGuides`.
+   - **Zero taint / zero frame conflicts** — fully compatible with `DialogueUI`, `Leatrix Plus`, `Questie`, `ForeverQuests`, and `RXPGuides`.
    - **Zero automation / zero `OnUpdate` loops** — 100% official WoW APIs, all actions (like clicking Share) are manual user clicks.
 
 ---

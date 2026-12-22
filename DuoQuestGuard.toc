@@ -1,9 +1,10 @@
 ## Interface: 16001
 ## Title: DuoQuestGuard
-## Notes: Silent party quest-sync, real two-way Escort Quest Guard & /dqg diff for duos in WoW: Forever. Zero chat spam, 100% compatible with DialogueUI, Questie & Leatrix Plus.
+## Notes: Silent party quest-sync, real two-way Escort Quest Guard, RestedXP escort safety bridge & /dqg diff for WoW: Forever.
 ## Author: dankmaster
-## Version: 1.1.0
+## Version: 1.2.0
 ## X-Website: https://github.com/dankmaster/DuoQuestGuard
+## OptionalDeps: RXPGuides
 ## SavedVariables: DuoQuestGuardDB
 
 EscortData.lua
