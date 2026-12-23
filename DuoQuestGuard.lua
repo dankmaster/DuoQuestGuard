@@ -26,6 +26,12 @@ local pendingAutoShares = {}    -- [qid] = { who = "...", title = "..." } queued
 local expectedSharedQuests = {} -- [qid] = { who = "...", title = "...", expiresAt = GetTime() + 30 }
 local seenQuestStartItems = {}  -- [itemID] = true (prevents login spam for existing bag items)
 local bagScanInitialized = false
+local waitingOnPartner = {}     -- [qid] = { title=..., startedAt=..., heldStep=..., peers={ [who]={done=bool, text=...} }, hadIncomplete=bool, timer=... }
+local partnerWaitingOnMe = {}   -- [qid] = true (send live progress updates only for quests partner is waiting on)
+local dismissedReadyCheck = {}  -- [qid] = true (user clicked Move On)
+local prevQuestComplete = {}    -- [qid] = bool
+local rxpAddonRef = nil
+local origRXPSetStep = nil
 
 local function safe(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -48,6 +54,7 @@ local function ensureDB()
     if DuoQuestGuardDB.autoShare == nil then DuoQuestGuardDB.autoShare = true end
     if DuoQuestGuardDB.autoAcceptShared == nil then DuoQuestGuardDB.autoAcceptShared = true end
     if DuoQuestGuardDB.questItemAlert == nil then DuoQuestGuardDB.questItemAlert = true end
+    if DuoQuestGuardDB.duoReadyCheck == nil then DuoQuestGuardDB.duoReadyCheck = true end
     if DuoQuestGuardDB.autoAcceptEscortPopup == nil then DuoQuestGuardDB.autoAcceptEscortPopup = true end
     if DuoQuestGuardDB.autoStartEscort == nil then DuoQuestGuardDB.autoStartEscort = true end
     if DuoQuestGuardDB.sharePrompt == nil then DuoQuestGuardDB.sharePrompt = true end
@@ -66,6 +73,10 @@ local function inParty()
         return false
     end
     return (IsInGroup and safe(IsInGroup)) or ((GetNumSubgroupMembers and (safe(GetNumSubgroupMembers) or 0) > 0))
+end
+
+local function hasAnyPeer()
+    return next(partnerState) ~= nil
 end
 
 local function sendParty(msg)
@@ -115,6 +126,157 @@ local function getQuestTitleByID(qid)
         if t and t ~= "" then return t end
     end
     return "Quest #" .. tostring(qid)
+end
+
+local function getQuestProgressInfo(qid)
+    if not qid or qid <= 0 then return true, "" end
+    if isQuestCompleted(qid) then return true, "" end
+    if not myQuests[qid] then return true, "" end
+    if C_QuestLog and C_QuestLog.IsComplete and safe(C_QuestLog.IsComplete, qid) then
+        return true, ""
+    end
+    local parts = {}
+    local allDone = true
+    if C_QuestLog and C_QuestLog.GetQuestObjectives then
+        local objs = safe(C_QuestLog.GetQuestObjectives, qid)
+        if type(objs) == "table" and #objs > 0 then
+            for _, o in ipairs(objs) do
+                if not o.finished then
+                    allDone = false
+                    if o.text and o.text ~= "" then
+                        parts[#parts + 1] = o.text
+                    end
+                end
+            end
+            return allDone, table.concat(parts, ", ")
+        end
+    end
+    return false, "in progress"
+end
+
+local function releaseRXPHold(qid)
+    local w = waitingOnPartner[qid]
+    if not w then return end
+    if w.timer and w.timer.Cancel then w.timer:Cancel() end
+    local heldStep = w.heldStep
+    waitingOnPartner[qid] = nil
+    if rxpAddonRef and origRXPSetStep and heldStep then
+        rxpAddonRef.updateSteps = true
+        if C_Timer and C_Timer.After then
+            C_Timer.After(0.15, function()
+                if rxpAddonRef and rxpAddonRef.currentGuide and RXPCData and RXPCData.currentStep == heldStep then
+                    safe(origRXPSetStep, heldStep)
+                end
+            end)
+        end
+    end
+end
+
+local function renderReadyCheckBanner(qid)
+    local w = waitingOnPartner[qid]
+    if not w then return end
+    local pendingLines = {}
+    for who, info in pairs(w.peers) do
+        if not info.done then
+            local prog = (info.text and info.text ~= "") and (": " .. info.text) or " (in progress)"
+            pendingLines[#pendingLines + 1] = who .. prog
+        end
+    end
+    if #pendingLines > 0 then
+        w.hadIncomplete = true
+        local holdTag = w.heldStep and " [RXP Targets held]" or ""
+        showBanner(
+            "alert",
+            "DUO READY CHECK" .. holdTag .. ": " .. (w.title or getQuestTitleByID(qid)),
+            "Partner still needs — " .. table.concat(pendingLines, " | "),
+            0,
+            "Move On",
+            function()
+                dismissedReadyCheck[qid] = true
+                releaseRXPHold(qid)
+            end
+        )
+    else
+        local hadWait = w.hadIncomplete
+        local title = w.title or getQuestTitleByID(qid)
+        releaseRXPHold(qid)
+        if hadWait then
+            playAlertSound(false)
+            showBanner(
+                "ok",
+                "BOTH READY: " .. title,
+                "Everyone in your duo finished this quest — moving on!",
+                6
+            )
+        end
+    end
+end
+
+local function startDuoReadyCheck(qid, title, heldStep)
+    local db = ensureDB()
+    if not db.duoReadyCheck or not inParty() or not hasAnyPeer() or dismissedReadyCheck[qid] then
+        return false
+    end
+    local interestedPeers = {}
+    local anyPeer = false
+    for who, st in pairs(partnerState) do
+        if st and st.quests and st.quests[qid] then
+            interestedPeers[who] = { done = false, text = "checking..." }
+            anyPeer = true
+        end
+    end
+    if not anyPeer then return false end
+
+    local existing = waitingOnPartner[qid]
+    if existing then
+        if heldStep and not existing.heldStep then existing.heldStep = heldStep end
+        return true
+    end
+
+    title = (title and title ~= "" and title) or getQuestTitleByID(qid)
+    local entry = {
+        title = title,
+        startedAt = GetTime(),
+        heldStep = heldStep,
+        peers = interestedPeers,
+        hadIncomplete = false,
+    }
+    -- 4s safety auto-release if no partner responds (e.g. disconnected/AFK) so RXP can never get stuck
+    if C_Timer and C_Timer.NewTimer then
+        entry.timer = C_Timer.NewTimer(4.0, function()
+            local w = waitingOnPartner[qid]
+            if w and not w.hadIncomplete then
+                releaseRXPHold(qid)
+            end
+        end)
+    end
+    waitingOnPartner[qid] = entry
+    sendParty(string.format("QDONE_CHK|%d|%s", qid, title:sub(1, 80)))
+    return true
+end
+
+local function checkMyQuestCompletionsAndProgress()
+    if not inParty() or not hasAnyPeer() then return end
+    local db = ensureDB()
+    -- 1. Send live progress updates ONLY for quests a partner asked us about
+    for qid in pairs(partnerWaitingOnMe) do
+        local done, progText = getQuestProgressInfo(qid)
+        if done then
+            partnerWaitingOnMe[qid] = nil
+            sendParty(string.format("QDONE_RES|%d|1|", qid))
+        else
+            sendParty(string.format("QDONE_RES|%d|0|%s", qid, (progText or ""):sub(1, 100)))
+        end
+    end
+    -- 2. Detect newly completed quests on our side and trigger Ready-Check if partner also has it
+    if not db.duoReadyCheck then return end
+    for qid, info in pairs(myQuests) do
+        local done = (C_QuestLog and C_QuestLog.IsComplete and safe(C_QuestLog.IsComplete, qid)) and true or false
+        if done and prevQuestComplete[qid] == false then
+            startDuoReadyCheck(qid, info.title, nil)
+        end
+        prevQuestComplete[qid] = done
+    end
 end
 
 local function scanMyQuests()
@@ -211,10 +373,6 @@ end
 -- Returns status map ONLY for confirmed DuoQuestGuard peers in party:
 -- [shortName] = "READY"|"FAR"|"DEAD"|"COMBAT"|"OFFLINE"
 -- Non-addon PUG players are intentionally ignored (we cannot check their quest state).
-local function hasAnyPeer()
-    return next(partnerState) ~= nil
-end
-
 local function getPartyUnitsStatus()
     local out = {}
     local n = (GetNumSubgroupMembers and safe(GetNumSubgroupMembers)) or 0
@@ -932,6 +1090,30 @@ local function handleAddonMessage(sender, msg)
             end
         end
 
+    elseif cmd == "QDONE_CHK" then
+        local qidStr = rest:match("^(%d+)")
+        local qid = tonumber(qidStr) or 0
+        if qid > 0 then
+            scanMyQuests()
+            local done, progText = getQuestProgressInfo(qid)
+            if done then
+                partnerWaitingOnMe[qid] = nil
+                sendParty(string.format("QDONE_RES|%d|1|", qid))
+            else
+                partnerWaitingOnMe[qid] = true
+                sendParty(string.format("QDONE_RES|%d|0|%s", qid, (progText or ""):sub(1, 100)))
+            end
+        end
+
+    elseif cmd == "QDONE_RES" then
+        local qidStr, doneStr, progText = rest:match("^(%d+)|([01])|(.*)$")
+        local qid = tonumber(qidStr) or 0
+        local w = qid > 0 and waitingOnPartner[qid] or nil
+        if w then
+            w.peers[who] = { done = (doneStr == "1"), text = progText or "" }
+            renderReadyCheckBanner(qid)
+        end
+
     elseif cmd == "QITEM" then
         local itemStr, qidStr, itemName = rest:match("^(%d+)|(%d+)|(.*)$")
         local itemID = tonumber(itemStr) or 0
@@ -1053,6 +1235,35 @@ local function installRXPBridge()
         end
         return origAutoAccept(titleOrId, ...)
     end
+    rxpAddonRef = rxp
+    if type(rxp.SetStep) == "function" and not origRXPSetStep then
+        origRXPSetStep = rxp.SetStep
+        rxp.SetStep = function(n, ...)
+            local db = ensureDB()
+            local cur = RXPCData and tonumber(RXPCData.currentStep)
+            if db.duoReadyCheck and inParty() and hasAnyPeer() and type(n) == "number" and cur and n == cur + 1 then
+                local guide = rxp.currentGuide
+                local prevStep = guide and guide.steps and guide.steps[cur]
+                if type(prevStep) == "table" and type(prevStep.elements) == "table" then
+                    for _, el in ipairs(prevStep.elements) do
+                        if type(el) == "table" and (el.tag == "complete" or el.tag == "collect") then
+                            local qid = tonumber(el.questId or el.questID)
+                            if qid and qid > 0 and not dismissedReadyCheck[qid] then
+                                if waitingOnPartner[qid] then
+                                    waitingOnPartner[qid].heldStep = cur
+                                    return -- Keep step, Active Targets & Active Items alive until partner finishes!
+                                end
+                                if startDuoReadyCheck(qid, getQuestTitleByID(qid), cur) then
+                                    return -- Hold briefly while checking partner & while partner finishes!
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            return origRXPSetStep(n, ...)
+        end
+    end
     rxpBridgeActive = true
 end
 
@@ -1118,11 +1329,15 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         else
             partnerState = {}
             activeEscortCheck = nil
+            for qid in pairs(waitingOnPartner) do releaseRXPHold(qid) end
+            partnerWaitingOnMe = {}
             stopEscortTicker()
         end
     elseif event == "BAG_UPDATE_DELAYED" then
         scanBagsForQuestStartItems(true)
     elseif event == "QUEST_LOG_UPDATE" then
+        scanMyQuests()
+        checkMyQuestCompletionsAndProgress()
         scheduleQuestSync()
     elseif event == "CHAT_MSG_ADDON" then
         if arg1 == PREFIX and (arg3 == "PARTY" or arg3 == "RAID") then
@@ -1277,7 +1492,7 @@ showConfigWindow = function()
     local db = ensureDB()
     if not configFrame then
         local f = CreateFrame("Frame", "DuoQuestGuardConfigFrame", UIParent, "BackdropTemplate")
-        f:SetSize(446, 594)
+        f:SetSize(446, 622)
         f:SetPoint("CENTER")
         f:SetClampedToScreen(true)
         f:SetFrameStrata("DIALOG")
@@ -1308,7 +1523,7 @@ showConfigWindow = function()
 
         local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         title:SetPoint("LEFT", headerBg, "LEFT", 14, 0)
-        title:SetText("DuoQuestGuard v1.6.0 — Settings")
+        title:SetText("DuoQuestGuard v1.7.0 — Settings")
 
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
@@ -1323,6 +1538,7 @@ showConfigWindow = function()
             { key = "autoShare",             label = "Auto-Share Quests (auto-share when partner confirms NEED_SHARE)" },
             { key = "autoAcceptShared",      label = "Auto-Accept Duo Shares (auto-accept quests we requested)" },
             { key = "questItemAlert",        label = "Quest-Start Drop Alert (notify when partner loots a quest-starting item)" },
+            { key = "duoReadyCheck",         label = "Duo Ready-Check (hold RXP Active Targets/Items until both finish)" },
             { key = "sound",                 label = "Sound Alerts" },
             { key = "locked",                label = "Lock Banner Position (Shift+Left-drag still moves anytime)" },
         }
@@ -1345,17 +1561,17 @@ showConfigWindow = function()
 
         local div = f:CreateTexture(nil, "ARTWORK")
         div:SetColorTexture(0.76, 0.62, 0.30, 0.35)
-        div:SetPoint("TOPLEFT", 18, -362)
-        div:SetPoint("TOPRIGHT", -18, -362)
+        div:SetPoint("TOPLEFT", 18, -390)
+        div:SetPoint("TOPRIGHT", -18, -390)
         div:SetHeight(1)
 
         local scaleLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        scaleLabel:SetPoint("TOPLEFT", 22, -374)
+        scaleLabel:SetPoint("TOPLEFT", 22, -402)
         scaleLabel:SetText("Banner Scale: 100%")
         f.scaleLabel = scaleLabel
 
         local slider = CreateFrame("Slider", "DuoQuestGuardScaleSlider", f, "OptionsSliderTemplate")
-        slider:SetPoint("TOPLEFT", 24, -396)
+        slider:SetPoint("TOPLEFT", 24, -424)
         slider:SetWidth(394)
         slider:SetMinMaxValues(0.65, 1.50)
         slider:SetValueStep(0.05)
@@ -1376,7 +1592,7 @@ showConfigWindow = function()
 
         local dockBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
         dockBtn:SetSize(402, 24)
-        dockBtn:SetPoint("TOPLEFT", 22, -430)
+        dockBtn:SetPoint("TOPLEFT", 22, -458)
         dockBtn:SetScript("OnClick", function(self)
             local d = ensureDB()
             local idx = 1
@@ -1391,8 +1607,8 @@ showConfigWindow = function()
         f.dockBtn = dockBtn
 
         local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        statusText:SetPoint("TOPLEFT", 22, -466)
-        statusText:SetPoint("TOPRIGHT", -22, -466)
+        statusText:SetPoint("TOPLEFT", 22, -494)
+        statusText:SetPoint("TOPRIGHT", -22, -494)
         statusText:SetJustifyH("LEFT")
         f.statusText = statusText
 
@@ -1499,6 +1715,9 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
             db.customEscorts[qid] = true
             print("|cff00ff99[DuoQuestGuard]|r Added custom escort quest ID " .. qid)
         end
+    elseif cmd == "readycheck" then
+        db.duoReadyCheck = not db.duoReadyCheck
+        print("|cff00ff99[DuoQuestGuard]|r Duo Ready-Check & RXP Target Hold: " .. (db.duoReadyCheck and "ON" or "OFF"))
     elseif cmd == "autoaccept" then
         db.autoAcceptShared = not db.autoAcceptShared
         print("|cff00ff99[DuoQuestGuard]|r Auto-accept requested duo shares: " .. (db.autoAcceptShared and "ON" or "OFF"))
