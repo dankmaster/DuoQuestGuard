@@ -154,12 +154,15 @@ local function getQuestProgressInfo(qid)
     return false, "in progress"
 end
 
-local function releaseRXPHold(qid)
+local function releaseRXPHold(qid, hideBannerIfShowing)
     local w = waitingOnPartner[qid]
     if not w then return end
     if w.timer and w.timer.Cancel then w.timer:Cancel() end
     local heldStep = w.heldStep
     waitingOnPartner[qid] = nil
+    if hideBannerIfShowing and alertFrame and alertFrame:IsShown() then
+        alertFrame:Hide()
+    end
     if rxpAddonRef and origRXPSetStep and heldStep then
         rxpAddonRef.updateSteps = true
         if C_Timer and C_Timer.After then
@@ -176,38 +179,50 @@ local function renderReadyCheckBanner(qid)
     local w = waitingOnPartner[qid]
     if not w then return end
     local pendingLines = {}
+    local anyRepliedIncomplete = false
     for who, info in pairs(w.peers) do
-        if not info.done then
+        if info.replied and not info.done then
+            anyRepliedIncomplete = true
             local prog = (info.text and info.text ~= "") and (": " .. info.text) or " (in progress)"
             pendingLines[#pendingLines + 1] = who .. prog
         end
     end
-    if #pendingLines > 0 then
+    if anyRepliedIncomplete and #pendingLines > 0 then
         w.hadIncomplete = true
-        local holdTag = w.heldStep and " [RXP Targets held]" or ""
+        local holdTag = w.heldStep and " [RXP held]" or ""
         showBanner(
-            "alert",
-            "DUO READY CHECK" .. holdTag .. ": " .. (w.title or getQuestTitleByID(qid)),
+            "ready",
+            (w.title or getQuestTitleByID(qid)) .. holdTag,
             "Partner still needs — " .. table.concat(pendingLines, " | "),
             0,
             "Move On",
             function()
                 dismissedReadyCheck[qid] = true
-                releaseRXPHold(qid)
+                releaseRXPHold(qid, true)
             end
         )
     else
-        local hadWait = w.hadIncomplete
-        local title = w.title or getQuestTitleByID(qid)
-        releaseRXPHold(qid)
-        if hadWait then
-            playAlertSound(false)
-            showBanner(
-                "ok",
-                "BOTH READY: " .. title,
-                "Everyone in your duo finished this quest — moving on!",
-                6
-            )
+        -- Check if every tracked peer has replied done
+        local allRepliedDone = true
+        for _, info in pairs(w.peers) do
+            if not info.replied or not info.done then
+                allRepliedDone = false
+                break
+            end
+        end
+        if allRepliedDone then
+            local hadWait = w.hadIncomplete
+            local title = w.title or getQuestTitleByID(qid)
+            releaseRXPHold(qid, not hadWait)
+            if hadWait then
+                playAlertSound(false)
+                showBanner(
+                    "ok",
+                    "BOTH READY: " .. title,
+                    "Everyone in your duo finished this quest — moving on!",
+                    6
+                )
+            end
         end
     end
 end
@@ -221,7 +236,7 @@ local function startDuoReadyCheck(qid, title, heldStep)
     local anyPeer = false
     for who, st in pairs(partnerState) do
         if st and st.quests and st.quests[qid] then
-            interestedPeers[who] = { done = false, text = "checking..." }
+            interestedPeers[who] = { replied = false, done = false, text = "" }
             anyPeer = true
         end
     end
@@ -241,12 +256,14 @@ local function startDuoReadyCheck(qid, title, heldStep)
         peers = interestedPeers,
         hadIncomplete = false,
     }
-    -- 4s safety auto-release if no partner responds (e.g. disconnected/AFK) so RXP can never get stuck
+    -- 3s silent safety auto-release if partner doesn't reply (e.g. older addon version or offline)
+    -- Never shows a stuck "checking..." banner!
     if C_Timer and C_Timer.NewTimer then
-        entry.timer = C_Timer.NewTimer(4.0, function()
+        entry.timer = C_Timer.NewTimer(3.0, function()
             local w = waitingOnPartner[qid]
             if w and not w.hadIncomplete then
-                releaseRXPHold(qid)
+                dismissedReadyCheck[qid] = true
+                releaseRXPHold(qid, true)
             end
         end)
     end
@@ -556,7 +573,13 @@ local BANNER_STYLES = {
         accent = { 0.22, 0.86, 0.42 },
         title  = { 0.35, 1.00, 0.52 },
         icon   = "Interface\\RaidFrame\\ReadyCheck-Ready",
-        tag    = "ESCORT READY",
+        tag    = "READY",
+    },
+    ready = {
+        accent = { 0.96, 0.75, 0.16 },
+        title  = { 1.00, 0.84, 0.25 },
+        icon   = "Interface\\Icons\\INV_Misc_Note_01",
+        tag    = "DUO READY CHECK",
     },
     info = {
         accent = { 0.26, 0.72, 0.96 },
@@ -1124,7 +1147,7 @@ local function handleAddonMessage(sender, msg)
         local qid = tonumber(qidStr) or 0
         local w = qid > 0 and waitingOnPartner[qid] or nil
         if w then
-            w.peers[who] = { done = (doneStr == "1"), text = progText or "" }
+            w.peers[who] = { replied = true, done = (doneStr == "1"), text = progText or "" }
             renderReadyCheckBanner(qid)
         end
 
@@ -1556,7 +1579,7 @@ showConfigWindow = function()
 
         local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         title:SetPoint("LEFT", headerBg, "LEFT", 14, 0)
-        title:SetText("DuoQuestGuard v1.7.2 — Settings")
+        title:SetText("DuoQuestGuard v1.7.3 — Settings")
 
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
