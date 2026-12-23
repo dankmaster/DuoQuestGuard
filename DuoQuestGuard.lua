@@ -1,5 +1,6 @@
--- DuoQuestGuard v1.3.0: Silent two-way party quest-sync, real Escort Quest Guard,
--- RestedXP (RXPGuides) runtime pause/resume bridge, /dqg diff, and in-game Settings UI.
+-- DuoQuestGuard v1.5.0: Silent two-way party quest-sync, smart Auto-Share & Auto-Accept,
+-- strict 28-yard Escort Quest Guard with Auto-Start (when ALL ready) & Auto-Accept Escort Popups,
+-- RestedXP (RXPGuides) runtime pause/resume bridge, /dqg diff, and native WoW Toast + Settings UI.
 -- 100% hidden PARTY addon messages (C_ChatInfo.SendAddonMessage), zero chat spam, 100% ToS-safe.
 -- Zero OnUpdate loops, zero file edits in other addons (survives all RestedXP & addon updates).
 
@@ -13,10 +14,16 @@ local activeEscortCheck = nil -- { qid = N, title = "...", responses = { [who] =
 local escortTicker = nil
 local alertFrame = nil
 local configFrame = nil
+local showBanner = nil
+local showConfigWindow = nil
 local hideTimer = nil
 local syncTimer = nil
+local escortAutoStartTimer = nil
 local lastEscortPing = 0
 local rxpBridgeActive = false
+local lastAutoShared = {}       -- [qid] = GetTime() anti-spam
+local pendingAutoShares = {}    -- [qid] = { who = "...", title = "..." } queued if in combat
+local expectedSharedQuests = {} -- [qid] = { who = "...", title = "...", expiresAt = GetTime() + 30 }
 
 local function safe(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -36,8 +43,16 @@ local function ensureDB()
     if DuoQuestGuardDB.rxpBridge == nil then DuoQuestGuardDB.rxpBridge = true end
     if DuoQuestGuardDB.popupAlarm == nil then DuoQuestGuardDB.popupAlarm = true end
     if DuoQuestGuardDB.syncEnabled == nil then DuoQuestGuardDB.syncEnabled = true end
+    if DuoQuestGuardDB.autoShare == nil then DuoQuestGuardDB.autoShare = true end
+    if DuoQuestGuardDB.autoAcceptShared == nil then DuoQuestGuardDB.autoAcceptShared = true end
+    if DuoQuestGuardDB.autoAcceptEscortPopup == nil then DuoQuestGuardDB.autoAcceptEscortPopup = true end
+    if DuoQuestGuardDB.autoStartEscort == nil then DuoQuestGuardDB.autoStartEscort = true end
     if DuoQuestGuardDB.sharePrompt == nil then DuoQuestGuardDB.sharePrompt = true end
     if DuoQuestGuardDB.sound == nil then DuoQuestGuardDB.sound = true end
+    if DuoQuestGuardDB.locked == nil then DuoQuestGuardDB.locked = false end
+    if type(DuoQuestGuardDB.anchorMode) ~= "string" then DuoQuestGuardDB.anchorMode = "free" end
+    if type(DuoQuestGuardDB.bannerScale) ~= "number" then DuoQuestGuardDB.bannerScale = 1.0 end
+    DuoQuestGuardDB.bannerScale = math.max(0.65, math.min(1.50, DuoQuestGuardDB.bannerScale))
     DuoQuestGuardDB.customEscorts = DuoQuestGuardDB.customEscorts or {}
     DuoQuestGuardDB.learnedEscortTitles = DuoQuestGuardDB.learnedEscortTitles or {}
     return DuoQuestGuardDB
@@ -126,12 +141,25 @@ local function scanMyQuests()
     return qmap
 end
 
+local function inCombat()
+    return (InCombatLockdown and InCombatLockdown()) or (UnitAffectingCombat and UnitAffectingCombat("player"))
+end
+
 local function shareQuestByID(qid)
-    if not qid or qid <= 0 then return end
+    if not qid or qid <= 0 or inCombat() then return false end
     if C_QuestLog and C_QuestLog.SetSelectedQuest and QuestLogPushQuest then
+        local prev = C_QuestLog.GetSelectedQuest and safe(C_QuestLog.GetSelectedQuest)
+        local idx = C_QuestLog.GetLogIndexForQuestID and safe(C_QuestLog.GetLogIndexForQuestID, qid)
         safe(C_QuestLog.SetSelectedQuest, qid)
-        safe(QuestLogPushQuest)
-        return
+        if idx and idx > 0 then
+            safe(QuestLogPushQuest, idx)
+        else
+            safe(QuestLogPushQuest)
+        end
+        if prev and prev > 0 and prev ~= qid then
+            safe(C_QuestLog.SetSelectedQuest, prev)
+        end
+        return true
     end
     if SelectQuestLogEntry and QuestLogPushQuest and GetNumQuestLogEntries and GetQuestLogTitle then
         local n = safe(GetNumQuestLogEntries) or 0
@@ -139,10 +167,41 @@ local function shareQuestByID(qid)
             local _, _, _, isHeader, _, _, _, id = safe(GetQuestLogTitle, i)
             if not isHeader and id == qid then
                 safe(SelectQuestLogEntry, i)
-                safe(QuestLogPushQuest)
-                return
+                safe(QuestLogPushQuest, i)
+                return true
             end
         end
+    end
+    return false
+end
+
+local function executeAutoShare(qid, who, title)
+    if not inParty() or not myQuests[qid] or not myQuests[qid].pushable then return end
+    if inCombat() then
+        pendingAutoShares[qid] = { who = who, title = title }
+        showBanner(
+            "info",
+            "Queued Auto-Share for " .. who,
+            string.format("[%s] — In combat; will auto-share as soon as combat ends.", title),
+            8
+        )
+        return
+    end
+    local now = GetTime()
+    if lastAutoShared[qid] and (now - lastAutoShared[qid]) < 15 then return end
+    lastAutoShared[qid] = now
+    pendingAutoShares[qid] = nil
+    local ok = shareQuestByID(qid)
+    if ok then
+        playAlertSound(false)
+        showBanner(
+            "ok",
+            "Auto-shared with " .. who,
+            string.format("[%s] — Shared automatically (confirmed missing by %s).", title, who),
+            6,
+            "Share Again",
+            function() shareQuestByID(qid) end
+        )
     end
 end
 
@@ -159,9 +218,14 @@ local function getPartyUnitsStatus()
             elseif UnitIsDeadOrGhost(unit) then
                 out[name] = "DEAD"
             else
-                -- CheckInteractDistance(unit, 4) is ~28 yards (safe escort accept radius)
-                local near = (CheckInteractDistance and safe(CheckInteractDistance, unit, 4))
-                    or (UnitInRange and select(1, safe(UnitInRange, unit)))
+                -- CheckInteractDistance(unit, 4) is ~28 yards (safe escort accept radius).
+                -- Do NOT fall back to UnitInRange (40 yards!) when CheckInteractDistance exists.
+                local near = false
+                if CheckInteractDistance then
+                    near = safe(CheckInteractDistance, unit, 4) and true or false
+                elseif UnitInRange then
+                    near = (select(1, safe(UnitInRange, unit))) and true or false
+                end
                 if not near then
                     out[name] = "FAR"
                 elseif UnitAffectingCombat and safe(UnitAffectingCombat, unit) then
@@ -175,7 +239,15 @@ local function getPartyUnitsStatus()
     return out
 end
 
+local function cancelEscortAutoStart()
+    if escortAutoStartTimer and escortAutoStartTimer.Cancel then
+        escortAutoStartTimer:Cancel()
+    end
+    escortAutoStartTimer = nil
+end
+
 local function stopEscortTicker()
+    cancelEscortAutoStart()
     if escortTicker and escortTicker.Cancel then
         escortTicker:Cancel()
     end
@@ -183,12 +255,59 @@ local function stopEscortTicker()
 end
 
 ---------------------------------------------------------------------------
--- Non-intrusive, movable Alert Banner (position saved in DuoQuestGuardDB.pos)
+-- Native WoW Toast Alert Banner (movable, dockable, scalable, lockable, Settings shortcut)
 ---------------------------------------------------------------------------
 
-local function applyBannerPos(f)
+local ANCHOR_MODES = {
+    { key = "free",           label = "Free (Drag anywhere)" },
+    { key = "questie_top",    label = "Above Questie Tracker" },
+    { key = "questie_bottom", label = "Below Questie Tracker" },
+    { key = "rxp_top",        label = "Above RestedXP" },
+    { key = "rxp_bottom",     label = "Below RestedXP" },
+    { key = "blizz_top",      label = "Above Blizzard Tracker" },
+}
+
+local function getAnchorLabel(mode)
+    for _, m in ipairs(ANCHOR_MODES) do
+        if m.key == mode then return m.label end
+    end
+    return "Free (Drag anywhere)"
+end
+
+local function resolveDockTarget(mode)
+    if mode == "questie_top" or mode == "questie_bottom" then
+        local qf = _G.Questie_BaseFrame
+        if qf and qf:IsShown() then return qf, (mode == "questie_top" and "TOP" or "BOTTOM") end
+    elseif mode == "rxp_top" or mode == "rxp_bottom" then
+        local rf = _G.RXPFrame
+        if rf and rf:IsShown() then return rf, (mode == "rxp_top" and "TOP" or "BOTTOM") end
+    elseif mode == "blizz_top" then
+        local bf = _G.ObjectiveTrackerFrame or _G.QuestWatchFrame
+        if bf and bf:IsShown() then return bf, "TOP" end
+    end
+    return nil, nil
+end
+
+local function applyBannerLayout(f)
     local db = ensureDB()
+    local sc = math.max(0.65, math.min(1.50, tonumber(db.bannerScale) or 1.0))
+    f:SetScale(sc)
     f:ClearAllPoints()
+
+    local dockFrame, edge = resolveDockTarget(db.anchorMode)
+    if dockFrame then
+        local tw = (dockFrame.GetWidth and dockFrame:GetWidth()) or 320
+        local w = math.max(300, math.min(446, math.floor(tw + 0.5)))
+        f:SetWidth(w)
+        if edge == "TOP" then
+            f:SetPoint("BOTTOMRIGHT", dockFrame, "TOPRIGHT", 0, 6)
+        else
+            f:SetPoint("TOPRIGHT", dockFrame, "BOTTOMRIGHT", 0, -6)
+        end
+        return
+    end
+
+    f:SetWidth(446)
     if db.pos and db.pos.point and db.pos.x and db.pos.y then
         f:SetPoint(db.pos.point, UIParent, db.pos.relPoint or db.pos.point, db.pos.x, db.pos.y)
     else
@@ -196,73 +315,221 @@ local function applyBannerPos(f)
     end
 end
 
+local function applyBannerPos(f)
+    applyBannerLayout(f)
+end
+
+local BANNER_STYLES = {
+    warn = {
+        accent = { 0.95, 0.24, 0.22 },
+        title  = { 1.00, 0.34, 0.30 },
+        icon   = "Interface\\DialogFrame\\UI-Dialog-Icon-AlertNew",
+        tag    = "ESCORT GUARD",
+    },
+    alert = {
+        accent = { 0.96, 0.75, 0.16 },
+        title  = { 1.00, 0.84, 0.25 },
+        icon   = "Interface\\Icons\\INV_Misc_Bell_01",
+        tag    = "ESCORT ALERT",
+    },
+    ok = {
+        accent = { 0.22, 0.86, 0.42 },
+        title  = { 0.35, 1.00, 0.52 },
+        icon   = "Interface\\RaidFrame\\ReadyCheck-Ready",
+        tag    = "ESCORT READY",
+    },
+    info = {
+        accent = { 0.26, 0.72, 0.96 },
+        title  = { 0.55, 0.86, 1.00 },
+        icon   = "Interface\\Icons\\INV_Misc_Note_01",
+        tag    = "DUO QUEST SYNC",
+    },
+}
+
 local function ensureBanner()
     if alertFrame then return alertFrame end
 
     local f = CreateFrame("Frame", "DuoQuestGuardBanner", UIParent, "BackdropTemplate")
-    f:SetSize(550, 88)
-    applyBannerPos(f)
+    f:SetSize(446, 78)
+    f:SetClampedToScreen(true)
+    applyBannerLayout(f)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
-    f:SetScript("OnDragStart", f.StartMoving)
+
+    f:SetScript("OnDragStart", function(self)
+        local db = ensureDB()
+        if not db.locked or (IsShiftKeyDown and IsShiftKeyDown()) then
+            self:StartMoving()
+            self._dragging = true
+        end
+    end)
     f:SetScript("OnDragStop", function(self)
+        if not self._dragging then return end
+        self._dragging = false
         self:StopMovingOrSizing()
         local p, _, rp, x, y = self:GetPoint()
         local db = ensureDB()
+        db.anchorMode = "free"
         db.pos = { point = p, relPoint = rp, x = math.floor(x + 0.5), y = math.floor(y + 0.5) }
+        if configFrame and configFrame.dockBtn then
+            configFrame.dockBtn:SetText("Dock: " .. getAnchorLabel("free"))
+        end
+    end)
+    f:SetScript("OnMouseUp", function(_, button)
+        if button == "RightButton" and showConfigWindow then
+            showConfigWindow()
+        end
+    end)
+    f:SetScript("OnEnter", function(self)
+        if GameTooltip then
+            local db = ensureDB()
+            GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+            GameTooltip:AddLine("DuoQuestGuard", 1, 0.82, 0)
+            if db.locked then
+                GameTooltip:AddLine("Locked — Shift+Left-drag to move", 0.8, 0.8, 0.8)
+            else
+                GameTooltip:AddLine("Left-drag to reposition", 0.8, 0.8, 0.8)
+            end
+            GameTooltip:AddLine("Right-click or click the gear icon for Settings", 0.65, 0.85, 1.0)
+            GameTooltip:Show()
+        end
+    end)
+    f:SetScript("OnLeave", function()
+        if GameTooltip then GameTooltip:Hide() end
     end)
     f:Hide()
 
     if f.SetBackdrop then
         f:SetBackdrop({
             bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
-            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Gold-Border",
-            tile = true, tileSize = 32, edgeSize = 16,
-            insets = { left = 4, right = 4, top = 4, bottom = 4 },
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true, tileSize = 16, edgeSize = 14,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
         })
+        f:SetBackdropColor(0.08, 0.08, 0.10, 0.94)
+        f:SetBackdropBorderColor(0.76, 0.62, 0.30, 0.95)
     end
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", 16, -12)
-    title:SetPoint("TOPRIGHT", -36, -12)
+    local innerBg = f:CreateTexture(nil, "BACKGROUND", nil, 1)
+    innerBg:SetTexture("Interface\\FrameGeneral\\UI-Background-Rock")
+    innerBg:SetPoint("TOPLEFT", 4, -4)
+    innerBg:SetPoint("BOTTOMRIGHT", -4, 4)
+    innerBg:SetVertexColor(0.32, 0.28, 0.24, 0.45)
+
+    local topGlow = f:CreateTexture(nil, "ARTWORK")
+    topGlow:SetColorTexture(1, 0.88, 0.55, 0.14)
+    topGlow:SetPoint("TOPLEFT", 5, -4)
+    topGlow:SetPoint("TOPRIGHT", -5, -4)
+    topGlow:SetHeight(1)
+
+    local accent = f:CreateTexture(nil, "ARTWORK")
+    accent:SetColorTexture(0.26, 0.72, 0.96, 0.95)
+    accent:SetPoint("TOPLEFT", 4, -4)
+    accent:SetPoint("BOTTOMLEFT", 4, 4)
+    accent:SetWidth(4)
+    f.accent = accent
+
+    local iconHolder = CreateFrame("Frame", nil, f)
+    iconHolder:SetSize(40, 40)
+    iconHolder:SetPoint("LEFT", 16, 0)
+
+    local iconTex = iconHolder:CreateTexture(nil, "ARTWORK")
+    iconTex:SetAllPoints()
+    iconTex:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    f.icon = iconTex
+
+    local iconBorder = iconHolder:CreateTexture(nil, "OVERLAY")
+    iconBorder:SetTexture("Interface\\Buttons\\UI-Quickslot2")
+    iconBorder:SetPoint("CENTER", 0, -1)
+    iconBorder:SetSize(64, 64)
+    iconBorder:SetVertexColor(0.95, 0.82, 0.45, 0.95)
+
+    local tag = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    tag:SetPoint("TOPLEFT", iconHolder, "TOPRIGHT", 12, 8)
+    tag:SetJustifyH("LEFT")
+    f.tag = tag
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOPLEFT", tag, "BOTTOMLEFT", 0, -2)
+    title:SetPoint("TOPRIGHT", f, "TOPRIGHT", -56, -24)
     title:SetJustifyH("LEFT")
+    title:SetWordWrap(false)
     f.title = title
 
-    local body = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    body:SetPoint("TOPLEFT", 16, -34)
-    body:SetPoint("TOPRIGHT", -128, -34)
+    local body = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    body:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
+    body:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -42)
     body:SetJustifyH("LEFT")
+    body:SetSpacing(2)
     f.body = body
 
     local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    closeBtn:SetSize(22, 22)
     closeBtn:SetPoint("TOPRIGHT", -2, -2)
+    closeBtn:SetScript("OnClick", function()
+        f:Hide()
+    end)
+
+    local gearBtn = CreateFrame("Button", nil, f)
+    gearBtn:SetSize(16, 16)
+    gearBtn:SetPoint("RIGHT", closeBtn, "LEFT", -2, 0)
+    local gearTex = gearBtn:CreateTexture(nil, "ARTWORK")
+    gearTex:SetAllPoints()
+    gearTex:SetTexture("Interface\\Buttons\\UI-OptionsButton")
+    gearTex:SetAlpha(0.75)
+    gearBtn:SetScript("OnEnter", function(self)
+        gearTex:SetAlpha(1.0)
+        if GameTooltip then
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:AddLine("DuoQuestGuard Settings", 1, 0.82, 0)
+            GameTooltip:Show()
+        end
+    end)
+    gearBtn:SetScript("OnLeave", function()
+        gearTex:SetAlpha(0.75)
+        if GameTooltip then GameTooltip:Hide() end
+    end)
+    gearBtn:SetScript("OnClick", function()
+        if showConfigWindow then showConfigWindow() end
+    end)
+    f.gearBtn = gearBtn
 
     local actionBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    actionBtn:SetSize(108, 26)
-    actionBtn:SetPoint("BOTTOMRIGHT", -14, 12)
+    actionBtn:SetSize(102, 22)
+    actionBtn:SetPoint("BOTTOMRIGHT", -12, 10)
     actionBtn:Hide()
     f.actionBtn = actionBtn
+
+    local fadeIn = f:CreateAnimationGroup()
+    local aIn = fadeIn:CreateAnimation("Alpha")
+    aIn:SetFromAlpha(0)
+    aIn:SetToAlpha(1)
+    aIn:SetDuration(0.18)
+    aIn:SetSmoothing("OUT")
+    f.fadeIn = fadeIn
 
     alertFrame = f
     return f
 end
 
-local function showBanner(level, heading, text, durationSec, btnLabel, btnOnClick)
+showBanner = function(level, heading, text, durationSec, btnLabel, btnOnClick)
     local f = ensureBanner()
-    local colors = {
-        warn  = { 1.0, 0.25, 0.25 }, -- red: wait / escort warning
-        alert = { 1.0, 0.78, 0.10 }, -- gold: partner started escort / popup
-        ok    = { 0.25, 1.0, 0.45 }, -- green: partner nearby & ready (or already done)
-        info  = { 0.45, 0.82, 1.0 }, -- blue: duo quest sync
-    }
-    local col = colors[level] or colors.info
-    f.title:SetTextColor(col[1], col[2], col[3])
+    local st = BANNER_STYLES[level] or BANNER_STYLES.info
+
+    f.accent:SetColorTexture(st.accent[1], st.accent[2], st.accent[3], 0.95)
+    f.tag:SetTextColor(st.accent[1], st.accent[2], st.accent[3])
+    f.tag:SetText(st.tag)
+    f.icon:SetTexture(st.icon)
+    f.title:SetTextColor(st.title[1], st.title[2], st.title[3])
     f.title:SetText(heading)
     f.body:SetText(text)
 
     if btnLabel and btnOnClick then
+        f.body:ClearAllPoints()
+        f.body:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -4)
+        f.body:SetPoint("TOPRIGHT", f, "TOPRIGHT", -122, -42)
         f.actionBtn:SetText(btnLabel)
         f.actionBtn:SetScript("OnClick", function()
             btnOnClick()
@@ -270,12 +537,30 @@ local function showBanner(level, heading, text, durationSec, btnLabel, btnOnClic
         end)
         f.actionBtn:Show()
     else
+        f.body:ClearAllPoints()
+        f.body:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -4)
+        f.body:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -42)
         f.actionBtn:Hide()
     end
 
+    local bodyH = f.body:GetStringHeight() or 14
+    local desiredH = math.max(76, math.floor(54 + bodyH))
+    f:SetHeight(desiredH)
+
+    applyBannerLayout(f)
+    local wasShown = f:IsShown()
     f:Show()
+    if not wasShown and f.fadeIn then
+        f.fadeIn:Stop()
+        f:SetAlpha(0)
+        f.fadeIn:Play()
+    else
+        f:SetAlpha(1)
+    end
+
     if hideTimer and hideTimer.Cancel then
         hideTimer:Cancel()
+        hideTimer = nil
     end
     if durationSec and durationSec > 0 and C_Timer and C_Timer.NewTimer then
         hideTimer = C_Timer.NewTimer(durationSec, function()
@@ -314,8 +599,10 @@ local function renderEscortCheckBanner(playAudio)
         end
     end
 
+    local db = ensureDB()
     local rxpTag = activeEscortCheck.rxpPaused and " [RXP paused]" or ""
     if #blockers > 0 then
+        cancelEscortAutoStart()
         activeEscortCheck.wasBlocked = true
         if playAudio then playAlertSound(true) end
         showBanner(
@@ -328,16 +615,57 @@ local function renderEscortCheckBanner(playAudio)
         local justUnblocked = activeEscortCheck.wasBlocked
         activeEscortCheck.wasBlocked = false
         if playAudio or justUnblocked then playAlertSound(false) end
-        showBanner(
-            "ok",
-            "ESCORT READY: " .. title,
-            "Nearby & needs quest: " .. table.concat(readyNeed, ", ") .. " — Safe to Accept!",
-            12,
-            "Accept Quest",
-            function()
-                if AcceptQuest then safe(AcceptQuest) end
+
+        -- Strict pre-check for Auto-Start Escort: require ALL readyNeed members to have confirmed NEED
+        -- (or been seen as peer) + currently within 28 yd, alive, out of combat, and dialog still open!
+        local allConfirmed = true
+        for _, nm in ipairs(readyNeed) do
+            if responses[nm] ~= "NEED" then
+                allConfirmed = false
+                break
             end
-        )
+        end
+
+        if db.autoStartEscort and allConfirmed and not activeEscortCheck.autoStartCancelled and not inCombat() then
+            if not escortAutoStartTimer and C_Timer and C_Timer.NewTimer then
+                local targetQid = qid
+                escortAutoStartTimer = C_Timer.NewTimer(1.2, function()
+                    escortAutoStartTimer = nil
+                    if not activeEscortCheck or activeEscortCheck.qid ~= targetQid or activeEscortCheck.autoStartCancelled then return end
+                    local curQid = (GetQuestID and safe(GetQuestID)) or 0
+                    if curQid ~= targetQid or inCombat() then return end
+                    -- Final live range/combat re-check right before AcceptQuest()
+                    local live = getPartyUnitsStatus()
+                    for _, nm in ipairs(readyNeed) do
+                        if live[nm] ~= "READY" then return end
+                    end
+                    if AcceptQuest then safe(AcceptQuest) end
+                end)
+            end
+            showBanner(
+                "ok",
+                "ALL READY — Auto-starting: " .. title,
+                "Confirmed nearby & ready: " .. table.concat(readyNeed, ", ") .. " — Starting in 1s...",
+                6,
+                "Cancel",
+                function()
+                    cancelEscortAutoStart()
+                    if activeEscortCheck then activeEscortCheck.autoStartCancelled = true end
+                end
+            )
+        else
+            showBanner(
+                "ok",
+                "ESCORT READY: " .. title,
+                "Nearby & needs quest: " .. table.concat(readyNeed, ", ") .. " — Safe to Accept!",
+                12,
+                "Accept Quest",
+                function()
+                    cancelEscortAutoStart()
+                    if AcceptQuest then safe(AcceptQuest) end
+                end
+            )
+        end
     elseif #skippedDoneOrHave > 0 then
         activeEscortCheck.wasBlocked = false
         if playAudio then playAlertSound(false) end
@@ -348,6 +676,7 @@ local function renderEscortCheckBanner(playAudio)
             8,
             "Accept Quest",
             function()
+                cancelEscortAutoStart()
                 if AcceptQuest then safe(AcceptQuest) end
             end
         )
@@ -520,13 +849,14 @@ local function handleAddonMessage(sender, msg)
             if db.syncEnabled and not myQuests[qid] and not isQuestCompleted(qid) then
                 title = (title and title ~= "" and title) or getQuestTitleByID(qid)
                 if pushStr == "1" then
+                    expectedSharedQuests[qid] = { who = who, title = title, expiresAt = GetTime() + 30 }
                     sendParty(string.format("NEED_SHARE|%d|%s", qid, title:sub(1, 80)))
                     playAlertSound(false)
                     showBanner(
                         "info",
                         "Duo Quest Sync: " .. who .. " picked up a quest",
-                        string.format("[%s] — Notified %s to Share it with you.", title, who),
-                        8
+                        string.format("[%s] — Requesting share from %s...", title, who),
+                        6
                     )
                 else
                     playAlertSound(false)
@@ -543,17 +873,27 @@ local function handleAddonMessage(sender, msg)
     elseif cmd == "NEED_SHARE" then
         local qidStr, title = rest:match("^(%d+)|(.*)$")
         local qid = tonumber(qidStr) or 0
-        if db.sharePrompt and qid > 0 and myQuests[qid] and myQuests[qid].pushable then
+        if qid > 0 and myQuests[qid] and myQuests[qid].pushable then
             title = (title and title ~= "" and title) or getQuestTitleByID(qid)
-            playAlertSound(false)
-            showBanner(
-                "info",
-                who .. " needs this quest!",
-                string.format("[%s] — Confirmed missing & not completed by %s.", title, who),
-                12,
-                "Share Quest",
-                function() shareQuestByID(qid) end
-            )
+            if db.autoShare then
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(0.4, function()
+                        executeAutoShare(qid, who, title)
+                    end)
+                else
+                    executeAutoShare(qid, who, title)
+                end
+            elseif db.sharePrompt then
+                playAlertSound(false)
+                showBanner(
+                    "info",
+                    who .. " needs this quest!",
+                    string.format("[%s] — Confirmed missing & not completed by %s.", title, who),
+                    12,
+                    "Share Quest",
+                    function() shareQuestByID(qid) end
+                )
+            end
         end
     end
 end
@@ -597,7 +937,9 @@ local function shouldPauseRXPForEscort(titleOrId)
         local ps = partnerState[name]
         local alreadyDone = ps and ps.completed and ps.completed[qid]
         local alreadyHas = ps and ps.quests and ps.quests[qid]
-        if not alreadyDone and not alreadyHas and ustate ~= "READY" then
+        -- Always pause RXP auto-accept on an escort quest if any party member still needs it,
+        -- so RXP never ninja-starts the escort before DuoQuestGuard's pre-check completes!
+        if not alreadyDone and not alreadyHas then
             return true, name, ustate
         end
     end
@@ -640,6 +982,7 @@ end
 
 local EVENTS = {
     "PLAYER_ENTERING_WORLD",
+    "PLAYER_REGEN_ENABLED",
     "GROUP_ROSTER_UPDATE",
     "QUEST_LOG_UPDATE",
     "QUEST_DETAIL",
@@ -669,6 +1012,23 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             sendParty("PING")
             scheduleQuestSync()
         end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if next(pendingAutoShares) ~= nil and inParty() then
+            local todo = {}
+            for qid, info in pairs(pendingAutoShares) do
+                todo[#todo + 1] = { qid = qid, who = info.who, title = info.title }
+            end
+            pendingAutoShares = {}
+            for i, item in ipairs(todo) do
+                if C_Timer and C_Timer.After then
+                    C_Timer.After(0.4 * i, function()
+                        executeAutoShare(item.qid, item.who, item.title)
+                    end)
+                else
+                    executeAutoShare(item.qid, item.who, item.title)
+                end
+            end
+        end
     elseif event == "GROUP_ROSTER_UPDATE" then
         if inParty() then
             sendParty("PING")
@@ -685,10 +1045,29 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             handleAddonMessage(arg4, arg2 or "")
         end
     elseif event == "QUEST_DETAIL" then
-        if not db.escortGuard or not inParty() then return end
+        if not inParty() then return end
         local qid = (GetQuestID and safe(GetQuestID)) or 0
         local title = (GetTitleText and safe(GetTitleText)) or ""
         local qtext = (GetQuestText and safe(GetQuestText)) or ""
+
+        -- Auto-accept ONLY non-escort quests that WE explicitly requested via NEED_SHARE within 30s
+        local exp = qid > 0 and expectedSharedQuests[qid] or nil
+        if exp and GetTime() <= (exp.expiresAt or 0) then
+            expectedSharedQuests[qid] = nil
+            if db.autoAcceptShared and not inCombat() and not ns.IsEscortQuest(qid, title, qtext) and AcceptQuest then
+                safe(AcceptQuest)
+                playAlertSound(false)
+                showBanner(
+                    "ok",
+                    "Auto-accepted from " .. (exp.who or "Partner"),
+                    string.format("[%s] — Shared & accepted automatically.", (title ~= "" and title) or exp.title or ("Quest #" .. qid)),
+                    5
+                )
+                return
+            end
+        end
+
+        if not db.escortGuard then return end
         if ns.IsEscortQuest(qid, title, qtext) then
             local alreadyPaused = activeEscortCheck and activeEscortCheck.qid == qid and activeEscortCheck.rxpPaused
             activeEscortCheck = {
@@ -737,7 +1116,17 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         if inParty() then
             sendParty("LEARN_ESC|" .. title:sub(1, 100))
         end
-        if db.popupAlarm then
+        if db.autoAcceptEscortPopup and inParty() and ConfirmAcceptQuest then
+            safe(ConfirmAcceptQuest)
+            if StaticPopup_Hide then safe(StaticPopup_Hide, "QUEST_ACCEPT") end
+            playAlertSound(false)
+            showBanner(
+                "ok",
+                "Auto-accepted Escort from " .. shortName(starter),
+                string.format("[%s] — Joined escort automatically!", title),
+                6
+            )
+        elseif db.popupAlarm then
             playAlertSound(true)
             showBanner(
                 "alert",
@@ -800,50 +1189,67 @@ local function printQuestDiff()
     end
 end
 
-local function showConfigWindow()
+showConfigWindow = function()
     local db = ensureDB()
     if not configFrame then
         local f = CreateFrame("Frame", "DuoQuestGuardConfigFrame", UIParent, "BackdropTemplate")
-        f:SetSize(420, 340)
+        f:SetSize(446, 566)
         f:SetPoint("CENTER")
+        f:SetClampedToScreen(true)
         f:SetFrameStrata("DIALOG")
         f:SetMovable(true)
         f:EnableMouse(true)
         f:RegisterForDrag("LeftButton")
         f:SetScript("OnDragStart", f.StartMoving)
         f:SetScript("OnDragStop", f.StopMovingOrSizing)
-        if f.SetBackdrop then
-            f:SetBackdrop({
-                bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-                tile = true, tileSize = 32, edgeSize = 16,
-                insets = { left = 4, right = 4, top = 4, bottom = 4 },
-            })
+        if UISpecialFrames then
+            table.insert(UISpecialFrames, "DuoQuestGuardConfigFrame")
         end
 
-        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-        title:SetPoint("TOP", 0, -14)
-        title:SetText("DuoQuestGuard v1.3.0 — Settings")
+        if f.SetBackdrop then
+            f:SetBackdrop({
+                bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Gold-Border",
+                tile = true, tileSize = 32, edgeSize = 18,
+                insets = { left = 5, right = 5, top = 5, bottom = 5 },
+            })
+            f:SetBackdropColor(0.08, 0.08, 0.10, 0.96)
+        end
+
+        local headerBg = f:CreateTexture(nil, "ARTWORK")
+        headerBg:SetColorTexture(0.18, 0.14, 0.08, 0.75)
+        headerBg:SetPoint("TOPLEFT", 6, -6)
+        headerBg:SetPoint("TOPRIGHT", -6, -6)
+        headerBg:SetHeight(32)
+
+        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        title:SetPoint("LEFT", headerBg, "LEFT", 14, 0)
+        title:SetText("DuoQuestGuard v1.5.0 — Settings")
 
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
 
         local checks = {
-            { key = "escortGuard", label = "Escort-Guard (check partner range & status before Accept)" },
-            { key = "rxpBridge",   label = "RestedXP Bridge (pause RXP auto-accept on escorts if partner not ready)" },
-            { key = "popupAlarm",  label = "Escort-Popup Alarm (gold banner + Accept button on partner start)" },
-            { key = "syncEnabled", label = "Duo Quest-Sync (notify when partner takes a quest you lack)" },
-            { key = "sharePrompt", label = "1-Click Share Prompt (only when partner confirms NEED_SHARE)" },
-            { key = "sound",       label = "Sound Alerts" },
+            { key = "escortGuard",           label = "Escort-Guard (strict 28 yd range & status check before Accept)" },
+            { key = "rxpBridge",             label = "RestedXP Bridge (always pause RXP auto-accept on escorts for check)" },
+            { key = "autoStartEscort",       label = "Auto-Start Escort (auto-Accept 1s after ALL party confirmed READY)" },
+            { key = "autoAcceptEscortPopup", label = "Auto-Accept Escort Popups (auto-join when partner starts escort)" },
+            { key = "popupAlarm",            label = "Escort-Popup Alarm (gold banner fallback if Auto-Accept is off)" },
+            { key = "syncEnabled",           label = "Duo Quest-Sync (notify when partner takes a quest you lack)" },
+            { key = "autoShare",             label = "Auto-Share Quests (auto-share when partner confirms NEED_SHARE)" },
+            { key = "autoAcceptShared",      label = "Auto-Accept Duo Shares (auto-accept quests we requested)" },
+            { key = "sound",                 label = "Sound Alerts" },
+            { key = "locked",                label = "Lock Banner Position (Shift+Left-drag still moves anytime)" },
         }
 
         f.boxes = {}
         for i, item in ipairs(checks) do
             local cb = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
-            cb:SetPoint("TOPLEFT", 18, -42 - (i - 1) * 32)
+            cb:SetSize(24, 24)
+            cb:SetPoint("TOPLEFT", 18, -46 - (i - 1) * 28)
             local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            lbl:SetPoint("LEFT", cb, "RIGHT", 4, 0)
-            lbl:SetWidth(345)
+            lbl:SetPoint("LEFT", cb, "RIGHT", 6, 0)
+            lbl:SetWidth(375)
             lbl:SetJustifyH("LEFT")
             lbl:SetText(item.label)
             cb:SetScript("OnClick", function(self)
@@ -852,9 +1258,56 @@ local function showConfigWindow()
             f.boxes[item.key] = cb
         end
 
+        local div = f:CreateTexture(nil, "ARTWORK")
+        div:SetColorTexture(0.76, 0.62, 0.30, 0.35)
+        div:SetPoint("TOPLEFT", 18, -334)
+        div:SetPoint("TOPRIGHT", -18, -334)
+        div:SetHeight(1)
+
+        local scaleLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        scaleLabel:SetPoint("TOPLEFT", 22, -346)
+        scaleLabel:SetText("Banner Scale: 100%")
+        f.scaleLabel = scaleLabel
+
+        local slider = CreateFrame("Slider", "DuoQuestGuardScaleSlider", f, "OptionsSliderTemplate")
+        slider:SetPoint("TOPLEFT", 24, -368)
+        slider:SetWidth(394)
+        slider:SetMinMaxValues(0.65, 1.50)
+        slider:SetValueStep(0.05)
+        if slider.SetObeyStepOnDrag then slider:SetObeyStepOnDrag(true) end
+        if _G["DuoQuestGuardScaleSliderLow"] then _G["DuoQuestGuardScaleSliderLow"]:SetText("65%") end
+        if _G["DuoQuestGuardScaleSliderHigh"] then _G["DuoQuestGuardScaleSliderHigh"]:SetText("150%") end
+        if _G["DuoQuestGuardScaleSliderText"] then _G["DuoQuestGuardScaleSliderText"]:SetText("") end
+        slider:SetScript("OnValueChanged", function(_, value)
+            local rounded = math.floor(value * 20 + 0.5) / 20
+            local d = ensureDB()
+            d.bannerScale = rounded
+            scaleLabel:SetText(string.format("Banner Scale: %d%%", math.floor(rounded * 100 + 0.5)))
+            if alertFrame then
+                applyBannerLayout(alertFrame)
+            end
+        end)
+        f.scaleSlider = slider
+
+        local dockBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        dockBtn:SetSize(402, 24)
+        dockBtn:SetPoint("TOPLEFT", 22, -402)
+        dockBtn:SetScript("OnClick", function(self)
+            local d = ensureDB()
+            local idx = 1
+            for i, m in ipairs(ANCHOR_MODES) do
+                if m.key == d.anchorMode then idx = i; break end
+            end
+            local nextMode = ANCHOR_MODES[(idx % #ANCHOR_MODES) + 1]
+            d.anchorMode = nextMode.key
+            self:SetText("Dock: " .. nextMode.label)
+            if alertFrame then applyBannerLayout(alertFrame) end
+        end)
+        f.dockBtn = dockBtn
+
         local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        statusText:SetPoint("TOPLEFT", 22, -242)
-        statusText:SetPoint("TOPRIGHT", -22, -242)
+        statusText:SetPoint("TOPLEFT", 22, -438)
+        statusText:SetPoint("TOPRIGHT", -22, -438)
         statusText:SetJustifyH("LEFT")
         f.statusText = statusText
 
@@ -867,21 +1320,38 @@ local function showConfigWindow()
             return b
         end
 
-        makeBtn("Test Banner", 18, 48, 120, function()
-            playAlertSound(true)
-            showBanner("warn", "HOLD ON! ESCORT QUEST: Rescue OOX-17/TN!", "WAIT FOR: Partner (FAR) — Drag banner to reposition.", 10, "Accept Quest", function() end)
+        makeBtn("Move / Preview", 18, 48, 130, function()
+            if alertFrame and alertFrame:IsShown() then
+                alertFrame:Hide()
+            else
+                showBanner("info", "DuoQuestGuard — Move & Scale Preview",
+                    "Drag this banner where you want it, adjust Scale in Settings, or click X to close.",
+                    0, "Share Quest", function() end)
+            end
         end)
-        makeBtn("Quest Diff", 148, 48, 120, printQuestDiff)
-        makeBtn("Sync Now", 278, 48, 120, function()
+        makeBtn("Test Escort", 156, 48, 130, function()
+            playAlertSound(true)
+            showBanner("warn", "Rescue OOX-17/TN!",
+                "WAIT FOR: Partner (FAR) — Do not click Accept yet!",
+                10, "Accept Quest", function() end)
+        end)
+        makeBtn("Quest Diff", 294, 48, 130, printQuestDiff)
+
+        makeBtn("Sync Now", 18, 16, 130, function()
             scanMyQuests()
             sendParty("PING")
             broadcastQuestList()
             print("|cff00ff99[DuoQuestGuard]|r Triggered silent party quest sync.")
         end)
-        makeBtn("Reset Banner Pos", 18, 16, 140, function()
-            ensureDB().pos = nil
-            if alertFrame then applyBannerPos(alertFrame) end
-            print("|cff00ff99[DuoQuestGuard]|r Banner position reset to top-center.")
+        makeBtn("Reset Pos & Scale", 156, 16, 168, function()
+            local d = ensureDB()
+            d.pos = nil
+            d.anchorMode = "free"
+            d.bannerScale = 1.0
+            slider:SetValue(1.0)
+            dockBtn:SetText("Dock: " .. getAnchorLabel("free"))
+            if alertFrame then applyBannerLayout(alertFrame) end
+            print("|cff00ff99[DuoQuestGuard]|r Banner position, dock mode, and scale reset to default.")
         end)
 
         configFrame = f
@@ -890,6 +1360,13 @@ local function showConfigWindow()
     for k, cb in pairs(configFrame.boxes) do
         cb:SetChecked(db[k] and true or false)
     end
+    local sc = math.max(0.65, math.min(1.50, tonumber(db.bannerScale) or 1.0))
+    configFrame.scaleSlider:SetValue(sc)
+    configFrame.scaleLabel:SetText(string.format("Banner Scale: %d%%", math.floor(sc * 100 + 0.5)))
+    if configFrame.dockBtn then
+        configFrame.dockBtn:SetText("Dock: " .. getAnchorLabel(db.anchorMode))
+    end
+
     local peers = {}
     for who in pairs(partnerState) do peers[#peers + 1] = who end
     configFrame.statusText:SetText(string.format(
@@ -937,6 +1414,37 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
             db.customEscorts[qid] = true
             print("|cff00ff99[DuoQuestGuard]|r Added custom escort quest ID " .. qid)
         end
+    elseif cmd == "autoaccept" then
+        db.autoAcceptShared = not db.autoAcceptShared
+        print("|cff00ff99[DuoQuestGuard]|r Auto-accept requested duo shares: " .. (db.autoAcceptShared and "ON" or "OFF"))
+    elseif cmd == "autoshare" then
+        db.autoShare = not db.autoShare
+        print("|cff00ff99[DuoQuestGuard]|r Auto-share confirmed missing quests: " .. (db.autoShare and "ON" or "OFF"))
+    elseif cmd == "lock" then
+        db.locked = not db.locked
+        print("|cff00ff99[DuoQuestGuard]|r Banner position: " .. (db.locked and "LOCKED (Shift+Left-drag to move)" or "UNLOCKED (Left-drag to move)"))
+    elseif cmd == "move" or cmd == "preview" then
+        showBanner("info", "DuoQuestGuard — Move & Scale Preview",
+            "Drag this banner where you want it, adjust Scale in Settings, or click X to close.",
+            0, "Share Quest", function() end)
+    elseif cmd == "dock" then
+        local map = {
+            free = "free", questie = "questie_top", questie_top = "questie_top", questie_bottom = "questie_bottom",
+            rxp = "rxp_top", rxp_top = "rxp_top", rxp_bottom = "rxp_bottom", blizz = "blizz_top", blizz_top = "blizz_top",
+        }
+        local target = map[arg]
+        if target then
+            db.anchorMode = target
+            if alertFrame then applyBannerLayout(alertFrame) end
+            print("|cff00ff99[DuoQuestGuard]|r Banner dock mode: " .. getAnchorLabel(target))
+        else
+            print("|cff00ff99[DuoQuestGuard]|r Usage: /dqg dock <free|questie|questie_bottom|rxp|rxp_bottom|blizz>")
+        end
+    elseif cmd == "scale" and tonumber(arg) then
+        local sc = math.max(0.65, math.min(1.50, tonumber(arg)))
+        db.bannerScale = sc
+        if alertFrame then applyBannerLayout(alertFrame) end
+        print(string.format("|cff00ff99[DuoQuestGuard]|r Banner scale set to %d%%.", math.floor(sc * 100 + 0.5)))
     elseif cmd == "test" then
         playAlertSound(true)
         showBanner(
