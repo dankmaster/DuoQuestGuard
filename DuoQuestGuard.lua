@@ -1241,20 +1241,39 @@ local function installRXPBridge()
         rxp.SetStep = function(n, ...)
             local db = ensureDB()
             local cur = RXPCData and tonumber(RXPCData.currentStep)
-            if db.duoReadyCheck and inParty() and hasAnyPeer() and type(n) == "number" and cur and n == cur + 1 then
+            -- Handle ANY forward advance (n > cur) so skipped class-specific steps (Druid/Warlock/etc.)
+            -- and #completewith sticky steps are ALL covered regardless of guide/step differences!
+            if db.duoReadyCheck and inParty() and hasAnyPeer() and type(n) == "number" and cur and n > cur then
                 local guide = rxp.currentGuide
-                local prevStep = guide and guide.steps and guide.steps[cur]
-                if type(prevStep) == "table" and type(prevStep.elements) == "table" then
-                    for _, el in ipairs(prevStep.elements) do
-                        if type(el) == "table" and (el.tag == "complete" or el.tag == "collect") then
-                            local qid = tonumber(el.questId or el.questID)
-                            if qid and qid > 0 and not dismissedReadyCheck[qid] then
-                                if waitingOnPartner[qid] then
-                                    waitingOnPartner[qid].heldStep = cur
-                                    return -- Keep step, Active Targets & Active Items alive until partner finishes!
-                                end
-                                if startDuoReadyCheck(qid, getQuestTitleByID(qid), cur) then
-                                    return -- Hold briefly while checking partner & while partner finishes!
+                local steps = guide and guide.steps
+                if type(steps) == "table" then
+                    local checkSteps = {}
+                    for idx = cur, math.min(n - 1, #steps) do
+                        checkSteps[#checkSteps + 1] = steps[idx]
+                    end
+                    -- Also inspect active sticky/#completewith steps currently on screen
+                    for idx = 1, math.min(cur - 1, #steps) do
+                        local st = steps[idx]
+                        if type(st) == "table" and st.active then
+                            checkSteps[#checkSteps + 1] = st
+                        end
+                    end
+                    for _, st in ipairs(checkSteps) do
+                        if type(st) == "table" and type(st.elements) == "table" then
+                            for _, el in ipairs(st.elements) do
+                                if type(el) == "table" and (el.tag == "complete" or el.tag == "collect") then
+                                    local qid = tonumber(el.questId or el.questID)
+                                    if qid and qid > 0 and not dismissedReadyCheck[qid] then
+                                        if waitingOnPartner[qid] then
+                                            waitingOnPartner[qid].heldStep = cur
+                                            st.completed = false
+                                            return -- Hold step, Active Targets & Active Items until partner finishes!
+                                        end
+                                        if startDuoReadyCheck(qid, getQuestTitleByID(qid), cur) then
+                                            st.completed = false
+                                            return -- Hold while checking partner & until partner finishes!
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1523,7 +1542,7 @@ showConfigWindow = function()
 
         local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         title:SetPoint("LEFT", headerBg, "LEFT", 14, 0)
-        title:SetText("DuoQuestGuard v1.7.0 — Settings")
+        title:SetText("DuoQuestGuard v1.7.1 — Settings")
 
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
