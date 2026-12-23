@@ -24,6 +24,8 @@ local rxpBridgeActive = false
 local lastAutoShared = {}       -- [qid] = GetTime() anti-spam
 local pendingAutoShares = {}    -- [qid] = { who = "...", title = "..." } queued if in combat
 local expectedSharedQuests = {} -- [qid] = { who = "...", title = "...", expiresAt = GetTime() + 30 }
+local seenQuestStartItems = {}  -- [itemID] = true (prevents login spam for existing bag items)
+local bagScanInitialized = false
 
 local function safe(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -45,6 +47,7 @@ local function ensureDB()
     if DuoQuestGuardDB.syncEnabled == nil then DuoQuestGuardDB.syncEnabled = true end
     if DuoQuestGuardDB.autoShare == nil then DuoQuestGuardDB.autoShare = true end
     if DuoQuestGuardDB.autoAcceptShared == nil then DuoQuestGuardDB.autoAcceptShared = true end
+    if DuoQuestGuardDB.questItemAlert == nil then DuoQuestGuardDB.questItemAlert = true end
     if DuoQuestGuardDB.autoAcceptEscortPopup == nil then DuoQuestGuardDB.autoAcceptEscortPopup = true end
     if DuoQuestGuardDB.autoStartEscort == nil then DuoQuestGuardDB.autoStartEscort = true end
     if DuoQuestGuardDB.sharePrompt == nil then DuoQuestGuardDB.sharePrompt = true end
@@ -205,7 +208,13 @@ local function executeAutoShare(qid, who, title)
     end
 end
 
--- Returns per-party-member status map: [shortName] = "READY"|"FAR"|"DEAD"|"COMBAT"|"OFFLINE"
+-- Returns status map ONLY for confirmed DuoQuestGuard peers in party:
+-- [shortName] = "READY"|"FAR"|"DEAD"|"COMBAT"|"OFFLINE"
+-- Non-addon PUG players are intentionally ignored (we cannot check their quest state).
+local function hasAnyPeer()
+    return next(partnerState) ~= nil
+end
+
 local function getPartyUnitsStatus()
     local out = {}
     local n = (GetNumSubgroupMembers and safe(GetNumSubgroupMembers)) or 0
@@ -213,30 +222,83 @@ local function getPartyUnitsStatus()
         local unit = "party" .. i
         if UnitExists(unit) then
             local name = shortName(UnitName(unit))
-            if not UnitIsConnected(unit) then
-                out[name] = "OFFLINE"
-            elseif UnitIsDeadOrGhost(unit) then
-                out[name] = "DEAD"
-            else
-                -- CheckInteractDistance(unit, 4) is ~28 yards (safe escort accept radius).
-                -- Do NOT fall back to UnitInRange (40 yards!) when CheckInteractDistance exists.
-                local near = false
-                if CheckInteractDistance then
-                    near = safe(CheckInteractDistance, unit, 4) and true or false
-                elseif UnitInRange then
-                    near = (select(1, safe(UnitInRange, unit))) and true or false
-                end
-                if not near then
-                    out[name] = "FAR"
-                elseif UnitAffectingCombat and safe(UnitAffectingCombat, unit) then
-                    out[name] = "COMBAT"
+            if partnerState[name] then
+                if not UnitIsConnected(unit) then
+                    out[name] = "OFFLINE"
+                elseif UnitIsDeadOrGhost(unit) then
+                    out[name] = "DEAD"
                 else
-                    out[name] = "READY"
+                    -- CheckInteractDistance(unit, 4) is ~28 yards (safe escort accept radius).
+                    -- Do NOT fall back to UnitInRange (40 yards!) when CheckInteractDistance exists.
+                    local near = false
+                    if CheckInteractDistance then
+                        near = safe(CheckInteractDistance, unit, 4) and true or false
+                    elseif UnitInRange then
+                        near = (select(1, safe(UnitInRange, unit))) and true or false
+                    end
+                    if not near then
+                        out[name] = "FAR"
+                    elseif UnitAffectingCombat and safe(UnitAffectingCombat, unit) then
+                        out[name] = "COMBAT"
+                    else
+                        out[name] = "READY"
+                    end
                 end
             end
         end
     end
     return out
+end
+
+local function hasItemInBags(targetItemID)
+    if not targetItemID or targetItemID <= 0 then return false end
+    if C_Container and C_Container.GetContainerNumSlots and C_Container.GetContainerItemID then
+        for bag = 0, 4 do
+            local slots = safe(C_Container.GetContainerNumSlots, bag) or 0
+            for slot = 1, slots do
+                if safe(C_Container.GetContainerItemID, bag, slot) == targetItemID then
+                    return true
+                end
+            end
+        end
+    elseif GetItemCount then
+        return (safe(GetItemCount, targetItemID) or 0) > 0
+    end
+    return false
+end
+
+local function scanBagsForQuestStartItems(announce)
+    if not (C_Container and C_Container.GetContainerNumSlots and C_Container.GetContainerItemQuestInfo) then
+        return
+    end
+    local current = {}
+    for bag = 0, 4 do
+        local slots = safe(C_Container.GetContainerNumSlots, bag) or 0
+        for slot = 1, slots do
+            local qinfo = safe(C_Container.GetContainerItemQuestInfo, bag, slot)
+            local qid = qinfo and (qinfo.questID or qinfo.questId)
+            if qid and qid > 0 and not qinfo.isActive then
+                local itemID = safe(C_Container.GetContainerItemID, bag, slot) or 0
+                if itemID > 0 then
+                    current[itemID] = true
+                    if announce and bagScanInitialized and not seenQuestStartItems[itemID] and inParty() and hasAnyPeer() then
+                        local itemName = (C_Item and C_Item.GetItemNameByID and safe(C_Item.GetItemNameByID, itemID))
+                            or (GetItemInfo and safe(GetItemInfo, itemID))
+                            or ("Item #" .. tostring(itemID))
+                        sendParty(string.format("QITEM|%d|%d|%s", itemID, qid, tostring(itemName):sub(1, 80)))
+                    end
+                    seenQuestStartItems[itemID] = true
+                end
+            end
+        end
+    end
+    -- Forget items no longer in bags so if looted again later it can announce cleanly
+    for itemID in pairs(seenQuestStartItems) do
+        if not current[itemID] then
+            seenQuestStartItems[itemID] = nil
+        end
+    end
+    bagScanInitialized = true
 end
 
 local function cancelEscortAutoStart()
@@ -870,6 +932,24 @@ local function handleAddonMessage(sender, msg)
             end
         end
 
+    elseif cmd == "QITEM" then
+        local itemStr, qidStr, itemName = rest:match("^(%d+)|(%d+)|(.*)$")
+        local itemID = tonumber(itemStr) or 0
+        local qid = tonumber(qidStr) or 0
+        if db.questItemAlert and itemID > 0 and qid > 0 then
+            scanMyQuests()
+            if not myQuests[qid] and not isQuestCompleted(qid) and not hasItemInBags(itemID) then
+                itemName = (itemName and itemName ~= "" and itemName) or ("Item #" .. tostring(itemID))
+                playAlertSound(false)
+                showBanner(
+                    "alert",
+                    who .. " looted a Quest-Starting Item!",
+                    string.format("[%s] — Stay & keep looting until you get yours too!", itemName),
+                    12
+                )
+            end
+        end
+
     elseif cmd == "NEED_SHARE" then
         local qidStr, title = rest:match("^(%d+)|(.*)$")
         local qid = tonumber(qidStr) or 0
@@ -984,6 +1064,7 @@ local EVENTS = {
     "PLAYER_ENTERING_WORLD",
     "PLAYER_REGEN_ENABLED",
     "GROUP_ROSTER_UPDATE",
+    "BAG_UPDATE_DELAYED",
     "QUEST_LOG_UPDATE",
     "QUEST_DETAIL",
     "QUEST_ACCEPTED",
@@ -1007,6 +1088,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             safe(RegisterAddonMessagePrefix, PREFIX)
         end
         scanMyQuests()
+        scanBagsForQuestStartItems(false)
         installRXPBridge()
         if inParty() then
             sendParty("PING")
@@ -1038,6 +1120,8 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             activeEscortCheck = nil
             stopEscortTicker()
         end
+    elseif event == "BAG_UPDATE_DELAYED" then
+        scanBagsForQuestStartItems(true)
     elseif event == "QUEST_LOG_UPDATE" then
         scheduleQuestSync()
     elseif event == "CHAT_MSG_ADDON" then
@@ -1067,7 +1151,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             end
         end
 
-        if not db.escortGuard then return end
+        if not db.escortGuard or not hasAnyPeer() then return end
         if ns.IsEscortQuest(qid, title, qtext) then
             local alreadyPaused = activeEscortCheck and activeEscortCheck.qid == qid and activeEscortCheck.rxpPaused
             activeEscortCheck = {
@@ -1193,7 +1277,7 @@ showConfigWindow = function()
     local db = ensureDB()
     if not configFrame then
         local f = CreateFrame("Frame", "DuoQuestGuardConfigFrame", UIParent, "BackdropTemplate")
-        f:SetSize(446, 566)
+        f:SetSize(446, 594)
         f:SetPoint("CENTER")
         f:SetClampedToScreen(true)
         f:SetFrameStrata("DIALOG")
@@ -1224,7 +1308,7 @@ showConfigWindow = function()
 
         local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         title:SetPoint("LEFT", headerBg, "LEFT", 14, 0)
-        title:SetText("DuoQuestGuard v1.5.0 — Settings")
+        title:SetText("DuoQuestGuard v1.6.0 — Settings")
 
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
@@ -1238,6 +1322,7 @@ showConfigWindow = function()
             { key = "syncEnabled",           label = "Duo Quest-Sync (notify when partner takes a quest you lack)" },
             { key = "autoShare",             label = "Auto-Share Quests (auto-share when partner confirms NEED_SHARE)" },
             { key = "autoAcceptShared",      label = "Auto-Accept Duo Shares (auto-accept quests we requested)" },
+            { key = "questItemAlert",        label = "Quest-Start Drop Alert (notify when partner loots a quest-starting item)" },
             { key = "sound",                 label = "Sound Alerts" },
             { key = "locked",                label = "Lock Banner Position (Shift+Left-drag still moves anytime)" },
         }
@@ -1260,17 +1345,17 @@ showConfigWindow = function()
 
         local div = f:CreateTexture(nil, "ARTWORK")
         div:SetColorTexture(0.76, 0.62, 0.30, 0.35)
-        div:SetPoint("TOPLEFT", 18, -334)
-        div:SetPoint("TOPRIGHT", -18, -334)
+        div:SetPoint("TOPLEFT", 18, -362)
+        div:SetPoint("TOPRIGHT", -18, -362)
         div:SetHeight(1)
 
         local scaleLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        scaleLabel:SetPoint("TOPLEFT", 22, -346)
+        scaleLabel:SetPoint("TOPLEFT", 22, -374)
         scaleLabel:SetText("Banner Scale: 100%")
         f.scaleLabel = scaleLabel
 
         local slider = CreateFrame("Slider", "DuoQuestGuardScaleSlider", f, "OptionsSliderTemplate")
-        slider:SetPoint("TOPLEFT", 24, -368)
+        slider:SetPoint("TOPLEFT", 24, -396)
         slider:SetWidth(394)
         slider:SetMinMaxValues(0.65, 1.50)
         slider:SetValueStep(0.05)
@@ -1291,7 +1376,7 @@ showConfigWindow = function()
 
         local dockBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
         dockBtn:SetSize(402, 24)
-        dockBtn:SetPoint("TOPLEFT", 22, -402)
+        dockBtn:SetPoint("TOPLEFT", 22, -430)
         dockBtn:SetScript("OnClick", function(self)
             local d = ensureDB()
             local idx = 1
@@ -1306,8 +1391,8 @@ showConfigWindow = function()
         f.dockBtn = dockBtn
 
         local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        statusText:SetPoint("TOPLEFT", 22, -438)
-        statusText:SetPoint("TOPRIGHT", -22, -438)
+        statusText:SetPoint("TOPLEFT", 22, -466)
+        statusText:SetPoint("TOPRIGHT", -22, -466)
         statusText:SetJustifyH("LEFT")
         f.statusText = statusText
 

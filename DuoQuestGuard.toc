@@ -2,7 +2,7 @@
 ## Title: DuoQuestGuard
 ## Notes: Silent party quest-sync, two-way Escort Quest Guard, RestedXP pause/resume safety bridge, /dqg diff & settings UI for WoW: Forever.
 ## Author: dankmaster
-## Version: 1.5.0
+## Version: 1.6.0
 ## X-Website: https://github.com/dankmaster/DuoQuestGuard
 ## OptionalDeps: RXPGuides
 ## SavedVariables: DuoQuestGuardDB
