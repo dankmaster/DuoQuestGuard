@@ -575,8 +575,21 @@ local function ensureBanner()
     applyBannerLayout(f)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
-    f:EnableMouse(true)
+    f:EnableMouse(false)
     f:RegisterForDrag("LeftButton")
+    f:SetScript("OnShow", function(self)
+        self:EnableMouse(true)
+    end)
+    f:SetScript("OnHide", function(self)
+        self:EnableMouse(false)
+        if self._dragging then
+            self._dragging = false
+            self:StopMovingOrSizing()
+        end
+        if GameTooltip and GameTooltip:IsOwned(self) then
+            GameTooltip:Hide()
+        end
+    end)
 
     f:SetScript("OnDragStart", function(self)
         local db = ensureDB()
@@ -728,6 +741,9 @@ local function ensureBanner()
     aIn:SetToAlpha(1)
     aIn:SetDuration(0.18)
     aIn:SetSmoothing("OUT")
+    fadeIn:SetScript("OnFinished", function()
+        f:SetAlpha(1)
+    end)
     f.fadeIn = fadeIn
 
     alertFrame = f
@@ -769,13 +785,11 @@ showBanner = function(level, heading, text, durationSec, btnLabel, btnOnClick)
 
     applyBannerLayout(f)
     local wasShown = f:IsShown()
+    f:SetAlpha(1)
     f:Show()
     if not wasShown and f.fadeIn then
         f.fadeIn:Stop()
-        f:SetAlpha(0)
         f.fadeIn:Play()
-    else
-        f:SetAlpha(1)
     end
 
     if hideTimer and hideTimer.Cancel then
@@ -1542,7 +1556,7 @@ showConfigWindow = function()
 
         local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         title:SetPoint("LEFT", headerBg, "LEFT", 14, 0)
-        title:SetText("DuoQuestGuard v1.7.1 — Settings")
+        title:SetText("DuoQuestGuard v1.7.2 — Settings")
 
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
