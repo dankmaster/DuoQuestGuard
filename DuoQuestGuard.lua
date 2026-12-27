@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.7.6"
+local VERSION = "1.8.0"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -238,8 +238,8 @@ local function renderReadyCheckBanner(qid)
                 playAlertSound(false)
                 showBanner(
                     "ok",
-                    "BOTH READY: " .. title,
-                    "Everyone in your duo finished this quest — moving on!",
+                    "Both of you are done",
+                    string.format("[%s] is finished, moving on.", title),
                     6
                 )
             end
@@ -727,7 +727,7 @@ local function ensureBanner()
         db.anchorMode = "free"
         db.pos = { point = p, relPoint = rp, x = math.floor(x + 0.5), y = math.floor(y + 0.5) }
         if configFrame and configFrame.dockBtn then
-            configFrame.dockBtn:SetText("Dock: " .. getAnchorLabel("free"))
+            configFrame.dockBtn:SetText("Position: " .. getAnchorLabel("free"))
         end
     end)
     f:SetScript("OnMouseUp", function(_, button)
@@ -786,7 +786,7 @@ local function ensureBanner()
 
     local iconHolder = CreateFrame("Frame", nil, f)
     iconHolder:SetSize(40, 40)
-    iconHolder:SetPoint("LEFT", 16, 0)
+    iconHolder:SetPoint("TOPLEFT", 16, -16)
 
     local iconTex = iconHolder:CreateTexture(nil, "ARTWORK")
     iconTex:SetAllPoints()
@@ -800,20 +800,18 @@ local function ensureBanner()
     iconBorder:SetVertexColor(0.95, 0.82, 0.45, 0.95)
 
     local tag = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    tag:SetPoint("TOPLEFT", iconHolder, "TOPRIGHT", 12, 8)
+    tag:SetPoint("TOPLEFT", iconHolder, "TOPRIGHT", 12, 5)
     tag:SetJustifyH("LEFT")
     f.tag = tag
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", tag, "BOTTOMLEFT", 0, -2)
-    title:SetPoint("TOPRIGHT", f, "TOPRIGHT", -56, -24)
     title:SetJustifyH("LEFT")
     title:SetWordWrap(false)
     f.title = title
 
     local body = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     body:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
-    body:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -42)
     body:SetJustifyH("LEFT")
     body:SetSpacing(2)
     f.body = body
@@ -883,28 +881,27 @@ showBanner = function(level, heading, text, durationSec, btnLabel, btnOnClick, i
     f.title:SetText(heading)
     f.body:SetText(text)
 
-    if btnLabel and btnOnClick then
-        f.body:ClearAllPoints()
-        f.body:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -4)
-        f.body:SetPoint("TOPRIGHT", f, "TOPRIGHT", -122, -42)
+    local hasBtn = btnLabel and btnOnClick
+    if hasBtn then
         f.actionBtn:SetText(btnLabel)
         f.actionBtn:SetScript("OnClick", function()
             btnOnClick()
             f:Hide()
         end)
-        f.actionBtn:Show()
-    else
-        f.body:ClearAllPoints()
-        f.body:SetPoint("TOPLEFT", f.title, "BOTTOMLEFT", 0, -4)
-        f.body:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -42)
-        f.actionBtn:Hide()
     end
+    f.actionBtn:SetShown(hasBtn and true or false)
 
-    local bodyH = f.body:GetStringHeight() or 14
-    local desiredH = math.max(76, math.floor(54 + bodyH))
-    f:SetHeight(desiredH)
-
+    -- Text widths follow the banner, which is narrower when docked. The button sits beside the text
+    -- when there is room, otherwise on a row of its own.
     applyBannerLayout(f)
+    local textW = (f:GetWidth() or 446) - 68
+    local btnBeside = hasBtn and textW >= 330
+    f.title:SetWidth(textW - 50)
+    f.body:SetWidth(textW - (btnBeside and 126 or 24))
+    local height = 54 + (f.body:GetStringHeight() or 14)
+    if hasBtn and not btnBeside then height = height + 28 end
+    f:SetHeight(math.max(74, math.floor(height)))
+
     local wasShown = f:IsShown()
     f:SetAlpha(1)
     f:Show()
@@ -1018,8 +1015,8 @@ local function renderEscortCheckBanner(playAudio)
             end
             showBanner(
                 "ok",
-                "ALL READY — Auto-starting: " .. title,
-                "Confirmed nearby & ready: " .. table.concat(readyNeed, ", ") .. " — Starting in 1s...",
+                "Everyone is ready",
+                string.format("[%s] starts in a second. Close and ready: %s.", title, table.concat(readyNeed, ", ")),
                 6,
                 "Cancel",
                 function()
@@ -1031,8 +1028,8 @@ local function renderEscortCheckBanner(playAudio)
         else
             showBanner(
                 "ok",
-                "ESCORT READY: " .. title,
-                "Nearby & needs quest: " .. table.concat(readyNeed, ", ") .. " — Safe to Accept!",
+                "Ready - you can accept now",
+                string.format("[%s] Close and ready: %s.", title, table.concat(readyNeed, ", ")),
                 12,
                 "Accept Quest",
                 function()
@@ -1047,8 +1044,8 @@ local function renderEscortCheckBanner(playAudio)
         if playAudio then playAlertSound(false) end
         showBanner(
             "ok",
-            "ESCORT CLEAR: " .. title,
-            "No need to wait (" .. table.concat(skippedDoneOrHave, ", ") .. ").",
+            "No need to wait",
+            string.format("[%s] %s.", title, table.concat(skippedDoneOrHave, ", ")),
             8,
             "Accept Quest",
             function()
@@ -1189,8 +1186,8 @@ local function handleAddonMessage(sender, msg)
             playAlertSound(true)
             showBanner(
                 "alert",
-                "ESCORT QUEST! " .. who .. " is at the NPC",
-                string.format("[%s] — You need this quest! Get close to %s before they Accept.", title, who),
+                who .. " is waiting for you",
+                string.format("[%s] is an escort quest that you need. Get close to %s so it can start.", title, who),
                 14
             )
         end
@@ -1218,10 +1215,10 @@ local function handleAddonMessage(sender, msg)
             playAlertSound(true)
             showBanner(
                 "alert",
-                who .. " STARTED ESCORT!",
-                string.format("[%s] — Click ACCEPT on the quest popup right now!", title),
+                who .. " started an escort",
+                string.format("[%s] Accept now to join.", title),
                 16,
-                "Accept Escort",
+                "Join escort",
                 function()
                     if ConfirmAcceptQuest then safe(ConfirmAcceptQuest) end
                 end
@@ -1242,7 +1239,7 @@ local function handleAddonMessage(sender, msg)
                     playAlertSound(false)
                     showBanner(
                         "info",
-                        "Duo Quest Sync: " .. who .. " picked up a quest",
+                        who .. " picked up a quest",
                         string.format("[%s] — Requesting share from %s...", title, who),
                         6
                     )
@@ -1250,7 +1247,7 @@ local function handleAddonMessage(sender, msg)
                     playAlertSound(false)
                     showBanner(
                         "info",
-                        "Duo Quest Sync: " .. who .. " picked up a quest",
+                        who .. " picked up a quest",
                         string.format("[%s] — Not shareable; grab it from the NPC!", title),
                         9
                     )
@@ -1633,18 +1630,18 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             playAlertSound(false)
             showBanner(
                 "ok",
-                "Auto-accepted Escort from " .. shortName(starter),
-                string.format("[%s] — Joined escort automatically!", title),
+                shortName(starter) .. " started an escort",
+                string.format("[%s] You joined automatically.", title),
                 6
             )
         elseif db.popupAlarm then
             playAlertSound(true)
             showBanner(
                 "alert",
-                "ESCORT STARTED BY " .. shortName(starter):upper() .. "!",
-                string.format("[%s] — Click ACCEPT now so you don't miss it!", title),
+                shortName(starter) .. " started an escort",
+                string.format("[%s] Accept now to join.", title),
                 18,
-                "Accept Escort",
+                "Join escort",
                 function()
                     if ConfirmAcceptQuest then safe(ConfirmAcceptQuest) end
                 end
@@ -1705,7 +1702,7 @@ showConfigWindow = function()
     local db = ensureDB()
     if not configFrame then
         local f = CreateFrame("Frame", "DuoQuestGuardConfigFrame", UIParent, "BackdropTemplate")
-        f:SetSize(446, 622)
+        f:SetSize(560, 374)
         f:SetPoint("CENTER")
         f:SetClampedToScreen(true)
         f:SetFrameStrata("DIALOG")
@@ -1741,51 +1738,93 @@ showConfigWindow = function()
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
 
-        local checks = {
-            { key = "escortGuard",           label = "Escort-Guard (strict 28 yd range & status check before Accept)" },
-            { key = "rxpBridge",             label = "RestedXP Bridge (always pause RXP auto-accept on escorts for check)" },
-            { key = "autoStartEscort",       label = "Auto-Start Escort (auto-Accept 1s after ALL party confirmed READY)" },
-            { key = "autoAcceptEscortPopup", label = "Auto-Accept Escort Popups (auto-join when partner starts escort)" },
-            { key = "popupAlarm",            label = "Escort-Popup Alarm (gold banner fallback if Auto-Accept is off)" },
-            { key = "syncEnabled",           label = "Duo Quest-Sync (notify when partner takes a quest you lack)" },
-            { key = "autoShare",             label = "Auto-Share Quests (auto-share when partner confirms NEED_SHARE)" },
-            { key = "autoAcceptShared",      label = "Auto-Accept Duo Shares (auto-accept quests we requested)" },
-            { key = "questItemAlert",        label = "Quest-Start Drop Alert (notify when partner loots a quest-starting item)" },
-            { key = "duoReadyCheck",         label = "Duo Ready-Check (hold RXP Active Targets/Items until both finish)" },
-            { key = "sound",                 label = "Sound Alerts" },
-            { key = "locked",                label = "Lock Banner Position (Shift+Left-drag still moves anytime)" },
-        }
+        local function sectionHeader(text, x, y, w)
+            local h = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            h:SetPoint("TOPLEFT", x, y)
+            h:SetText(text)
+            local line = f:CreateTexture(nil, "ARTWORK")
+            line:SetColorTexture(0.76, 0.62, 0.30, 0.35)
+            line:SetPoint("TOPLEFT", x, y - 17)
+            line:SetSize(w, 1)
+        end
 
         f.boxes = {}
-        for i, item in ipairs(checks) do
+        local function checkbox(item, x, y, w, onChange)
             local cb = CreateFrame("CheckButton", nil, f, "UICheckButtonTemplate")
             cb:SetSize(24, 24)
-            cb:SetPoint("TOPLEFT", 18, -46 - (i - 1) * 28)
+            cb:SetPoint("TOPLEFT", x - 4, y)
+            cb:SetHitRectInsets(0, 24 - w, 0, 0) -- the text is clickable too
             local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            lbl:SetPoint("LEFT", cb, "RIGHT", 6, 0)
-            lbl:SetWidth(375)
-            lbl:SetJustifyH("LEFT")
+            lbl:SetPoint("LEFT", cb, "RIGHT", 4, 0)
             lbl:SetText(item.label)
             cb:SetScript("OnClick", function(self)
                 ensureDB()[item.key] = self:GetChecked() and true or false
+                if onChange then onChange(item.key) end
+            end)
+            cb:SetScript("OnEnter", function(self)
+                if not GameTooltip then return end
+                GameTooltip:SetOwner(self, "ANCHOR_TOPLEFT")
+                GameTooltip:AddLine(item.label, 1, 0.82, 0)
+                GameTooltip:AddLine(item.tip, 0.9, 0.9, 0.9, true)
+                GameTooltip:Show()
+            end)
+            cb:SetScript("OnLeave", function()
+                if GameTooltip then GameTooltip:Hide() end
             end)
             f.boxes[item.key] = cb
         end
 
-        local div = f:CreateTexture(nil, "ARTWORK")
-        div:SetColorTexture(0.76, 0.62, 0.30, 0.35)
-        div:SetPoint("TOPLEFT", 18, -390)
-        div:SetPoint("TOPRIGHT", -18, -390)
-        div:SetHeight(1)
+        local LEFT, RIGHT, COL = 20, 290, 250
+        local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        statusText:SetPoint("TOPLEFT", LEFT, -48)
+        f.statusText = statusText
+
+        local groups = {
+            { "Escort quests", LEFT, -74, {
+                { key = "escortGuard", label = "Check on partner before accepting",
+                  tip = "Warns you when your partner is too far away, dead, offline or in combat." },
+                { key = "autoStartEscort", label = "Accept when everyone is ready",
+                  tip = "Accepts the escort about a second after everyone who needs it is close and ready." },
+                { key = "autoAcceptEscortPopup", label = "Join partner's escort automatically",
+                  tip = "Answers yes to the popup when your partner starts an escort." },
+                { key = "popupAlarm", label = "Alarm if I have to join myself",
+                  tip = "A banner when your partner starts an escort and joining automatically is off." },
+            } },
+            { "Shared quests", RIGHT, -74, {
+                { key = "syncEnabled", label = "Tell me about quests I am missing",
+                  tip = "When your partner takes a quest you do not have." },
+                { key = "autoShare", label = "Share what partner is missing",
+                  tip = "Shares a quest when your partner's addon asks for it." },
+                { key = "autoAcceptShared", label = "Accept shares I asked for",
+                  tip = "Never escorts, and only quests this addon asked your partner for." },
+                { key = "questItemAlert", label = "Tell me about quest-starting loot",
+                  tip = "When your partner loots an item that starts a quest you do not have." },
+            } },
+            { "RestedXP", LEFT, -200, {
+                { key = "rxpBridge", label = "Work together with RestedXP",
+                  tip = "Pauses its auto-accept on escorts. When off, RestedXP is left alone and the option below does nothing." },
+                { key = "duoReadyCheck", label = "Wait for partner before next step",
+                  tip = "Keeps the step and its targets until you have both finished the quest. Also shows what your partner has left." },
+            } },
+            { "Banner", RIGHT, -200, {
+                { key = "sound", label = "Play sounds", tip = "Sounds for warnings and messages." },
+                { key = "locked", label = "Lock position", tip = "Shift + left-drag still moves it." },
+            } },
+        }
+        for _, g in ipairs(groups) do
+            sectionHeader(g[1], g[2], g[3], COL)
+            for i, item in ipairs(g[4]) do
+                checkbox(item, g[2], g[3] - 22 - (i - 1) * 24, COL)
+            end
+        end
 
         local scaleLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        scaleLabel:SetPoint("TOPLEFT", 22, -402)
-        scaleLabel:SetText("Banner Scale: 100%")
+        scaleLabel:SetPoint("TOPLEFT", LEFT, -284)
         f.scaleLabel = scaleLabel
 
         local slider = CreateFrame("Slider", "DuoQuestGuardScaleSlider", f, "OptionsSliderTemplate")
-        slider:SetPoint("TOPLEFT", 24, -424)
-        slider:SetWidth(394)
+        slider:SetPoint("TOPLEFT", LEFT, -300)
+        slider:SetWidth(COL)
         slider:SetMinMaxValues(0.65, 1.50)
         slider:SetValueStep(0.05)
         if slider.SetObeyStepOnDrag then slider:SetObeyStepOnDrag(true) end
@@ -1796,7 +1835,7 @@ showConfigWindow = function()
             local rounded = math.floor(value * 20 + 0.5) / 20
             local d = ensureDB()
             d.bannerScale = rounded
-            scaleLabel:SetText(string.format("Banner Scale: %d%%", math.floor(rounded * 100 + 0.5)))
+            scaleLabel:SetText(string.format("Size: %d%%", math.floor(rounded * 100 + 0.5)))
             if alertFrame then
                 applyBannerLayout(alertFrame)
             end
@@ -1804,8 +1843,8 @@ showConfigWindow = function()
         f.scaleSlider = slider
 
         local dockBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-        dockBtn:SetSize(402, 24)
-        dockBtn:SetPoint("TOPLEFT", 22, -458)
+        dockBtn:SetSize(COL, 24)
+        dockBtn:SetPoint("TOPLEFT", RIGHT, -298)
         dockBtn:SetScript("OnClick", function(self)
             local d = ensureDB()
             local idx = 1
@@ -1814,27 +1853,23 @@ showConfigWindow = function()
             end
             local nextMode = ANCHOR_MODES[(idx % #ANCHOR_MODES) + 1]
             d.anchorMode = nextMode.key
-            self:SetText("Dock: " .. nextMode.label)
+            self:SetText("Position: " .. nextMode.label)
             if alertFrame then applyBannerLayout(alertFrame) end
         end)
         f.dockBtn = dockBtn
 
-        local statusText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        statusText:SetPoint("TOPLEFT", 22, -494)
-        statusText:SetPoint("TOPRIGHT", -22, -494)
-        statusText:SetJustifyH("LEFT")
-        f.statusText = statusText
-
-        local function makeBtn(label, x, y, w, fn)
+        local nBtn = 0
+        local function makeBtn(label, fn)
             local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-            b:SetSize(w, 24)
-            b:SetPoint("BOTTOMLEFT", x, y)
+            b:SetSize(100, 24)
+            b:SetPoint("BOTTOMLEFT", LEFT + nBtn * 105, 18)
+            nBtn = nBtn + 1
             b:SetText(label)
             b:SetScript("OnClick", fn)
             return b
         end
 
-        makeBtn("Move / Preview", 18, 48, 130, function()
+        makeBtn("Preview", function()
             if alertFrame and alertFrame:IsShown() then
                 alertFrame:Hide()
             else
@@ -1843,25 +1878,25 @@ showConfigWindow = function()
                     0, "Share Quest", function() end)
             end
         end)
-        makeBtn("Test Escort", 156, 48, 130, function()
+        makeBtn("Test escort", function()
             playAlertSound(true)
             showEscortWaitBanner("Rescue OOX-17/TN!", { "Partner (too far away)" }, true, 10)
         end)
-        makeBtn("Quest Diff", 294, 48, 130, printQuestDiff)
+        makeBtn("Quest list", printQuestDiff)
 
-        makeBtn("Sync Now", 18, 16, 130, function()
+        makeBtn("Sync now", function()
             scanMyQuests()
             sendParty("PING")
             broadcastQuestList()
             print("|cff00ff99[DuoQuestGuard]|r Triggered silent party quest sync.")
         end)
-        makeBtn("Reset Pos & Scale", 156, 16, 168, function()
+        makeBtn("Reset banner", function()
             local d = ensureDB()
             d.pos = nil
             d.anchorMode = "free"
             d.bannerScale = 1.0
             slider:SetValue(1.0)
-            dockBtn:SetText("Dock: " .. getAnchorLabel("free"))
+            dockBtn:SetText("Position: " .. getAnchorLabel("free"))
             if alertFrame then applyBannerLayout(alertFrame) end
             print("|cff00ff99[DuoQuestGuard]|r Banner position, dock mode, and scale reset to default.")
         end)
@@ -1874,17 +1909,16 @@ showConfigWindow = function()
     end
     local sc = math.max(0.65, math.min(1.50, tonumber(db.bannerScale) or 1.0))
     configFrame.scaleSlider:SetValue(sc)
-    configFrame.scaleLabel:SetText(string.format("Banner Scale: %d%%", math.floor(sc * 100 + 0.5)))
+    configFrame.scaleLabel:SetText(string.format("Size: %d%%", math.floor(sc * 100 + 0.5)))
     if configFrame.dockBtn then
-        configFrame.dockBtn:SetText("Dock: " .. getAnchorLabel(db.anchorMode))
+        configFrame.dockBtn:SetText("Position: " .. getAnchorLabel(db.anchorMode))
     end
 
     local peers = {}
     for who in pairs(partnerState) do peers[#peers + 1] = who end
-    configFrame.statusText:SetText(string.format(
-        "RestedXP Bridge: %s | Connected peers: %s",
-        rxpBridgeActive and "|cff00ff00ACTIVE|r" or "|cffaaaaaaNot loaded|r",
-        #peers > 0 and table.concat(peers, ", ") or "none"
+    configFrame.statusText:SetText(string.format("RestedXP: %s     Partner: %s",
+        rxpBridgeActive and "|cff40e060connected|r" or "|cff999999not found|r",
+        #peers > 0 and ("|cff40e060" .. table.concat(peers, ", ") .. "|r") or "|cff999999none with DuoQuestGuard|r"
     ))
     configFrame:Show()
 end

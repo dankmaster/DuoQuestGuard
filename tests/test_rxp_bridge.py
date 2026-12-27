@@ -355,7 +355,7 @@ def escort_banner_without_dialogueui_stays_put():
 def partner_arriving_autostarts():
     lua = client("10")
     lua.execute(ESCORT + DETAIL_EV + "MSG('ESC_RES|435|NEED'); CheckInteractDistance = function() return true end; MSG('ESC_RES|435|NEED')")
-    assert "Auto-starting" in lua.eval("TEXTS()")
+    assert "Everyone is ready" in lua.eval("TEXTS()")
     lua.execute("RUN(2)")
     assert lua.eval("#LOG") == 1
 
