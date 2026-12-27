@@ -1,4 +1,4 @@
--- DuoQuestGuard v1.5.0: Silent two-way party quest-sync, smart Auto-Share & Auto-Accept,
+-- DuoQuestGuard: Silent two-way party quest-sync, smart Auto-Share & Auto-Accept,
 -- strict 28-yard Escort Quest Guard with Auto-Start (when ALL ready) & Auto-Accept Escort Popups,
 -- RestedXP (RXPGuides) runtime pause/resume bridge, /dqg diff, and native WoW Toast + Settings UI.
 -- 100% hidden PARTY addon messages (C_ChatInfo.SendAddonMessage), zero chat spam, 100% ToS-safe.
@@ -6,6 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
+local VERSION = "1.7.4"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -26,12 +27,11 @@ local pendingAutoShares = {}    -- [qid] = { who = "...", title = "..." } queued
 local expectedSharedQuests = {} -- [qid] = { who = "...", title = "...", expiresAt = GetTime() + 30 }
 local seenQuestStartItems = {}  -- [itemID] = true (prevents login spam for existing bag items)
 local bagScanInitialized = false
-local waitingOnPartner = {}     -- [qid] = { title=..., startedAt=..., heldStep=..., peers={ [who]={done=bool, text=...} }, hadIncomplete=bool, timer=... }
+local waitingOnPartner = {}     -- [qid] = { title=..., startedAt=..., heldStep=..., heldTarget=..., heldGuide=..., peers={ [who]={done=bool, text=...} }, hadIncomplete=bool, timer=... }
 local partnerWaitingOnMe = {}   -- [qid] = true (send live progress updates only for quests partner is waiting on)
-local dismissedReadyCheck = {}  -- [qid] = true (user clicked Move On)
+local dismissedReadyCheck = {}  -- [qid] = true (ready-check settled: Move On, everyone done, or no reply)
 local prevQuestComplete = {}    -- [qid] = bool
 local rxpAddonRef = nil
-local origRXPSetStep = nil
 
 local function safe(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -158,20 +158,23 @@ local function releaseRXPHold(qid, hideBannerIfShowing)
     local w = waitingOnPartner[qid]
     if not w then return end
     if w.timer and w.timer.Cancel then w.timer:Cancel() end
-    local heldStep = w.heldStep
     waitingOnPartner[qid] = nil
     if hideBannerIfShowing and alertFrame and alertFrame:IsShown() then
         alertFrame:Hide()
     end
-    if rxpAddonRef and origRXPSetStep and heldStep then
-        rxpAddonRef.updateSteps = true
-        if C_Timer and C_Timer.After then
-            C_Timer.After(0.15, function()
-                if rxpAddonRef and rxpAddonRef.currentGuide and RXPCData and RXPCData.currentStep == heldStep then
-                    safe(origRXPSetStep, heldStep)
-                end
-            end)
-        end
+    local rxp, heldStep, target, guide = rxpAddonRef, w.heldStep, w.heldTarget, w.heldGuide
+    if rxp and heldStep and C_Timer and C_Timer.After then
+        C_Timer.After(0.15, function()
+            -- Only continue if RXP is still parked on the step we held
+            if not (RXPCData and rxp.currentGuide == guide and tonumber(RXPCData.currentStep) == heldStep) then return end
+            if target and getQuestProgressInfo(qid) then
+                -- Resume the blocked advance through RXP's own update loop. Reloading heldStep instead
+                -- would reset its already finished elements.
+                rxp.nextStep = rxp.nextStep or target
+            else
+                rxp.updateSteps = true
+            end
+        end)
     end
 end
 
@@ -213,6 +216,8 @@ local function renderReadyCheckBanner(qid)
         if allRepliedDone then
             local hadWait = w.hadIncomplete
             local title = w.title or getQuestTitleByID(qid)
+            -- Settled: without this RXP's next advance would start a new check, hold again, and never move on
+            dismissedReadyCheck[qid] = true
             releaseRXPHold(qid, not hadWait)
             if hadWait then
                 playAlertSound(false)
@@ -261,15 +266,61 @@ local function startDuoReadyCheck(qid, title, heldStep)
     if C_Timer and C_Timer.NewTimer then
         entry.timer = C_Timer.NewTimer(3.0, function()
             local w = waitingOnPartner[qid]
-            if w and not w.hadIncomplete then
+            if not w then return end
+            -- Stop waiting for peers that never answered, so they cannot block the others' result
+            for who, info in pairs(w.peers) do
+                if not info.replied then w.peers[who] = nil end
+            end
+            if next(w.peers) == nil then
                 dismissedReadyCheck[qid] = true
                 releaseRXPHold(qid, true)
+            else
+                renderReadyCheckBanner(qid)
             end
         end)
     end
     waitingOnPartner[qid] = entry
     sendParty(string.format("QDONE_CHK|%d|%s", qid, title:sub(1, 80)))
     return true
+end
+
+-- Partner reloaded (and forgot that we are waiting): ask again
+local function resendReadyChecks(who)
+    for qid, w in pairs(waitingOnPartner) do
+        if w.peers[who] then
+            sendParty(string.format("QDONE_CHK|%d|%s", qid, (w.title or ""):sub(1, 80)))
+        end
+    end
+end
+
+-- Never keep waiting for a partner who went offline
+local function dropOfflinePeers()
+    local offline = {}
+    local n = (GetNumSubgroupMembers and safe(GetNumSubgroupMembers)) or 0
+    for i = 1, n do
+        local unit = "party" .. i
+        if UnitExists(unit) and not UnitIsConnected(unit) then
+            offline[shortName(UnitName(unit))] = true
+        end
+    end
+    if next(offline) == nil then return end
+    local affected = {}
+    for qid, w in pairs(waitingOnPartner) do
+        for who in pairs(w.peers) do
+            if offline[who] then
+                w.peers[who] = nil
+                affected[qid] = true
+            end
+        end
+    end
+    for qid in pairs(affected) do
+        if next(waitingOnPartner[qid].peers) == nil then
+            dismissedReadyCheck[qid] = true
+            releaseRXPHold(qid, true)
+        else
+            renderReadyCheckBanner(qid)
+        end
+    end
 end
 
 local function checkMyQuestCompletionsAndProgress()
@@ -287,6 +338,10 @@ local function checkMyQuestCompletionsAndProgress()
     end
     -- 2. Detect newly completed quests on our side and trigger Ready-Check if partner also has it
     if not db.duoReadyCheck then return end
+    for qid in pairs(dismissedReadyCheck) do
+        -- Taken again, or progress lost: a later completion deserves a new check
+        if myQuests[qid] and not getQuestProgressInfo(qid) then dismissedReadyCheck[qid] = nil end
+    end
     for qid, info in pairs(myQuests) do
         local done = (C_QuestLog and C_QuestLog.IsComplete and safe(C_QuestLog.IsComplete, qid)) and true or false
         if done and prevQuestComplete[qid] == false then
@@ -1012,6 +1067,7 @@ local function handleAddonMessage(sender, msg)
     if cmd == "PING" then
         scanMyQuests()
         broadcastQuestList()
+        resendReadyChecks(who)
 
     elseif cmd == "SY" then
         local idxStr, totStr, listStr = rest:match("^(%d+)|(%d+)|(.*)$")
@@ -1036,6 +1092,11 @@ local function handleAddonMessage(sender, msg)
         if qid > 0 then
             partnerState[who].quests[qid] = nil
             partnerState[who].completed[qid] = true
+            local w = waitingOnPartner[qid]
+            if w and w.peers[who] then
+                w.peers[who] = { replied = true, done = true, text = "" }
+                renderReadyCheckBanner(qid)
+            end
         end
 
     elseif cmd == "LEARN_ESC" then
@@ -1076,6 +1137,7 @@ local function handleAddonMessage(sender, msg)
         if activeEscortCheck and activeEscortCheck.qid == qid and status then
             activeEscortCheck.responses[who] = status
             renderEscortCheckBanner(false)
+            if ns.ResumeRXPAutoAccept then ns.ResumeRXPAutoAccept(qid) end
         end
 
     elseif cmd == "ESC_GO" then
@@ -1227,7 +1289,7 @@ local function shouldPauseRXPForEscort(titleOrId)
 
     local title = (GetTitleText and safe(GetTitleText)) or ""
     local qtext = (GetQuestText and safe(GetQuestText)) or ""
-    if not ns.IsEscortQuest(qid, title, qtext) then
+    if myQuests[qid] or not ns.IsEscortQuest(qid, title, qtext) then
         return false
     end
 
@@ -1245,11 +1307,69 @@ local function shouldPauseRXPForEscort(titleOrId)
     return false
 end
 
+-- Partner turned out to have/have done the escort: let RXP retry the accept it was denied.
+-- RXP re-runs QuestAutomation() on the open dialog when questAutoAccept is set.
+function ns.ResumeRXPAutoAccept(qid)
+    local chk = activeEscortCheck
+    if rxpAddonRef and chk and chk.qid == qid and chk.rxpPaused and not shouldPauseRXPForEscort(qid) then
+        chk.rxpPaused = false
+        rxpAddonRef.questAutoAccept = true
+    end
+end
+
+-- Returns true if RXP must stay on its current step because a quest that WE have finished there
+-- is still unfinished for a partner.
+local function shouldHoldRXPStep(rxp, n)
+    local db = ensureDB()
+    if not db.rxpBridge or not db.duoReadyCheck or not inParty() or not hasAnyPeer() then return false end
+    local cur = RXPCData and tonumber(RXPCData.currentStep)
+    if type(n) ~= "number" or not cur or n <= cur then return false end
+    -- SetStep calls itself to pass sticky/completed steps, after it has already saved the new progress.
+    -- Blocking such an inner call leaves RXP half-updated. It stamps lastStepUpdate first, and GetTime()
+    -- is constant within a frame, so this also catches jumps that entered through an unwrapped reference.
+    if rxp.lastStepUpdate == GetTime() then return false end
+    local guide = rxp.currentGuide
+    local steps = guide and guide.steps
+    if type(steps) ~= "table" then return false end
+
+    local checkSteps = {}
+    for idx = cur, math.min(n - 1, #steps) do
+        checkSteps[#checkSteps + 1] = steps[idx]
+    end
+    -- Also inspect active sticky/#completewith steps currently on screen
+    for idx = 1, math.min(cur - 1, #steps) do
+        local st = steps[idx]
+        if type(st) == "table" and st.active then
+            checkSteps[#checkSteps + 1] = st
+        end
+    end
+    for _, st in ipairs(checkSteps) do
+        for _, el in ipairs(type(st) == "table" and type(st.elements) == "table" and st.elements or {}) do
+            if type(el) == "table" and (el.tag == "complete" or el.tag == "collect") then
+                local qid = tonumber(el.questId or el.questID)
+                -- Only when the WHOLE quest is done for us. Otherwise a step covering one objective of
+                -- several would hold both players, and neither would be shown the next objective.
+                if qid and qid > 0 and myQuests[qid] and not dismissedReadyCheck[qid]
+                    and getQuestProgressInfo(qid) and startDuoReadyCheck(qid, getQuestTitleByID(qid), cur) then
+                    local w = waitingOnPartner[qid]
+                    local newlyHeld = w.heldTarget == nil
+                    w.heldStep, w.heldTarget, w.heldGuide = cur, n, guide
+                    if type(steps[cur]) == "table" then steps[cur].completed = false end
+                    if newlyHeld and w.hadIncomplete then renderReadyCheckBanner(qid) end
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function installRXPBridge()
     if rxpBridgeActive then return end
     local rxp = nil
-    if LibStub then
-        local ace = safe(LibStub, "AceAddon-3.0", true)
+    -- LibStub is a callable table, not a function, so safe(LibStub, ...) would always return nil
+    if type(LibStub) == "table" and LibStub.GetLibrary then
+        local ace = safe(LibStub.GetLibrary, LibStub, "AceAddon-3.0", true)
         if ace and ace.GetAddon then
             rxp = safe(ace.GetAddon, ace, "RXPGuides", true)
         end
@@ -1257,67 +1377,28 @@ local function installRXPBridge()
     if type(rxp) ~= "table" or type(rxp.QuestAutoAccept) ~= "function" then
         return
     end
+    rxpAddonRef = rxp
+    -- Our checks run through safe(): an error in them must never break RXP itself
     local origAutoAccept = rxp.QuestAutoAccept
     rxp.QuestAutoAccept = function(titleOrId, ...)
-        local pause = shouldPauseRXPForEscort(titleOrId)
-        if pause then
-            if activeEscortCheck then
+        if safe(shouldPauseRXPForEscort, titleOrId) then
+            if activeEscortCheck and activeEscortCheck.qid == titleOrId then
                 activeEscortCheck.rxpPaused = true
             else
-                local qid = tonumber(titleOrId) or 0
-                local title = (GetTitleText and safe(GetTitleText)) or getQuestTitleByID(qid)
-                activeEscortCheck = { qid = qid, title = title, responses = {}, rxpPaused = true, wasBlocked = true }
+                local title = (GetTitleText and safe(GetTitleText)) or getQuestTitleByID(titleOrId)
+                activeEscortCheck = { qid = titleOrId, title = title, responses = {}, rxpPaused = true, wasBlocked = true }
             end
             return false
         end
         return origAutoAccept(titleOrId, ...)
     end
-    rxpAddonRef = rxp
-    if type(rxp.SetStep) == "function" and not origRXPSetStep then
-        origRXPSetStep = rxp.SetStep
+    if type(rxp.SetStep) == "function" then
+        local origSetStep = rxp.SetStep
         rxp.SetStep = function(n, ...)
-            local db = ensureDB()
-            local cur = RXPCData and tonumber(RXPCData.currentStep)
-            -- Handle ANY forward advance (n > cur) so skipped class-specific steps (Druid/Warlock/etc.)
-            -- and #completewith sticky steps are ALL covered regardless of guide/step differences!
-            if db.duoReadyCheck and inParty() and hasAnyPeer() and type(n) == "number" and cur and n > cur then
-                local guide = rxp.currentGuide
-                local steps = guide and guide.steps
-                if type(steps) == "table" then
-                    local checkSteps = {}
-                    for idx = cur, math.min(n - 1, #steps) do
-                        checkSteps[#checkSteps + 1] = steps[idx]
-                    end
-                    -- Also inspect active sticky/#completewith steps currently on screen
-                    for idx = 1, math.min(cur - 1, #steps) do
-                        local st = steps[idx]
-                        if type(st) == "table" and st.active then
-                            checkSteps[#checkSteps + 1] = st
-                        end
-                    end
-                    for _, st in ipairs(checkSteps) do
-                        if type(st) == "table" and type(st.elements) == "table" then
-                            for _, el in ipairs(st.elements) do
-                                if type(el) == "table" and (el.tag == "complete" or el.tag == "collect") then
-                                    local qid = tonumber(el.questId or el.questID)
-                                    if qid and qid > 0 and not dismissedReadyCheck[qid] then
-                                        if waitingOnPartner[qid] then
-                                            waitingOnPartner[qid].heldStep = cur
-                                            st.completed = false
-                                            return -- Hold step, Active Targets & Active Items until partner finishes!
-                                        end
-                                        if startDuoReadyCheck(qid, getQuestTitleByID(qid), cur) then
-                                            st.completed = false
-                                            return -- Hold while checking partner & until partner finishes!
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
+            if safe(shouldHoldRXPStep, rxp, n) then
+                return -- Hold step, Active Targets & Active Items until partner finishes!
             end
-            return origRXPSetStep(n, ...)
+            return origSetStep(n, ...)
         end
     end
     rxpBridgeActive = true
@@ -1382,10 +1463,12 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         if inParty() then
             sendParty("PING")
             scheduleQuestSync()
+            dropOfflinePeers()
         else
             partnerState = {}
             activeEscortCheck = nil
-            for qid in pairs(waitingOnPartner) do releaseRXPHold(qid) end
+            for qid in pairs(waitingOnPartner) do releaseRXPHold(qid, true) end
+            dismissedReadyCheck = {}
             partnerWaitingOnMe = {}
             stopEscortTicker()
         end
@@ -1459,6 +1542,8 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         end
     elseif event == "QUEST_TURNED_IN" then
         local qid = tonumber(arg1) or 0
+        local w = waitingOnPartner[qid]
+        if w then releaseRXPHold(qid, w.hadIncomplete) end
         if qid > 0 and inParty() then
             sendParty(string.format("DONE|%d", qid))
         end
@@ -1579,7 +1664,7 @@ showConfigWindow = function()
 
         local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         title:SetPoint("LEFT", headerBg, "LEFT", 14, 0)
-        title:SetText("DuoQuestGuard v1.7.3 — Settings")
+        title:SetText("DuoQuestGuard v" .. VERSION .. " — Settings")
 
         local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
         closeBtn:SetPoint("TOPRIGHT", -4, -4)
@@ -1818,7 +1903,7 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
     else
         local peers = {}
         for who in pairs(partnerState) do peers[#peers + 1] = who end
-        print("|cff00ff99[DuoQuestGuard v1.3.0]|r Commands: /dqg config | /dqg diff | /dqg sync now | /dqg test | /dqg escort <questID>")
+        print("|cff00ff99[DuoQuestGuard v" .. VERSION .. "]|r Commands: /dqg config | /dqg diff | /dqg sync now | /dqg test | /dqg escort <questID>")
         print(string.format("  EscortGuard=%s | RXPBridge=%s (%s) | Sound=%s | Peers: %s",
             db.escortGuard and "ON" or "OFF",
             db.rxpBridge and "ON" or "OFF",
