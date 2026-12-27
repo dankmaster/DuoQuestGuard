@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.8.1"
+local VERSION = "1.8.2"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -1917,6 +1917,14 @@ showConfigWindow = function()
         #peers > 0 and ("|cff40e060" .. table.concat(peers, ", ") .. "|r") or "|cff999999none with DuoQuestGuard|r"
     ))
     configFrame:Show()
+end
+
+-- For the ForeverClock hub: names of the partners whose DuoQuestGuard has answered
+function DuoQuestGuardStatus()
+    local names = {}
+    for who in pairs(partnerState) do names[#names + 1] = who end
+    table.sort(names)
+    return names
 end
 
 ---------------------------------------------------------------------------
