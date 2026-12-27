@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.8.0"
+local VERSION = "1.8.1"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -652,35 +652,38 @@ local function applyBannerPos(f)
     applyBannerLayout(f)
 end
 
+-- Own icons with the ring in the same image, so it is always centered
+local ICONS = "Interface\\AddOns\\" .. ADDON_NAME .. "\\Icons\\"
+
 local BANNER_STYLES = {
     warn = {
         accent = { 0.95, 0.24, 0.22 },
         title  = { 1.00, 0.34, 0.30 },
-        icon   = "Interface\\DialogFrame\\UI-Dialog-Icon-AlertNew",
+        icon   = ICONS .. "Waiting",
         tag    = "ESCORT QUEST - WAITING FOR PARTNER",
     },
     alert = {
         accent = { 0.96, 0.75, 0.16 },
         title  = { 1.00, 0.84, 0.25 },
-        icon   = "Interface\\Icons\\INV_Misc_Bell_01",
+        icon   = ICONS .. "Alert",
         tag    = "ESCORT ALERT",
     },
     ok = {
         accent = { 0.22, 0.86, 0.42 },
         title  = { 0.35, 1.00, 0.52 },
-        icon   = "Interface\\RaidFrame\\ReadyCheck-Ready",
+        icon   = ICONS .. "Ready",
         tag    = "READY",
     },
     ready = {
         accent = { 0.96, 0.75, 0.16 },
         title  = { 1.00, 0.84, 0.25 },
-        icon   = "Interface\\Icons\\INV_Misc_Note_01",
+        icon   = ICONS .. "Step",
         tag    = "DUO READY CHECK",
     },
     info = {
         accent = { 0.26, 0.72, 0.96 },
         title  = { 0.55, 0.86, 1.00 },
-        icon   = "Interface\\Icons\\INV_Misc_Note_01",
+        icon   = ICONS .. "Quest",
         tag    = "DUO QUEST SYNC",
     },
 }
@@ -785,22 +788,15 @@ local function ensureBanner()
     f.accent = accent
 
     local iconHolder = CreateFrame("Frame", nil, f)
-    iconHolder:SetSize(40, 40)
-    iconHolder:SetPoint("TOPLEFT", 16, -16)
+    iconHolder:SetSize(52, 52)
+    iconHolder:SetPoint("TOPLEFT", 14, -12)
 
     local iconTex = iconHolder:CreateTexture(nil, "ARTWORK")
     iconTex:SetAllPoints()
-    iconTex:SetTexCoord(0.07, 0.93, 0.07, 0.93)
     f.icon = iconTex
 
-    local iconBorder = iconHolder:CreateTexture(nil, "OVERLAY")
-    iconBorder:SetTexture("Interface\\Buttons\\UI-Quickslot2")
-    iconBorder:SetPoint("CENTER", 0, -1)
-    iconBorder:SetSize(64, 64)
-    iconBorder:SetVertexColor(0.95, 0.82, 0.45, 0.95)
-
     local tag = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    tag:SetPoint("TOPLEFT", iconHolder, "TOPRIGHT", 12, 5)
+    tag:SetPoint("TOPLEFT", iconHolder, "TOPRIGHT", 10, 1)
     tag:SetJustifyH("LEFT")
     f.tag = tag
 
@@ -894,13 +890,13 @@ showBanner = function(level, heading, text, durationSec, btnLabel, btnOnClick, i
     -- Text widths follow the banner, which is narrower when docked. The button sits beside the text
     -- when there is room, otherwise on a row of its own.
     applyBannerLayout(f)
-    local textW = (f:GetWidth() or 446) - 68
-    local btnBeside = hasBtn and textW >= 330
+    local textW = (f:GetWidth() or 446) - 76
+    local btnBeside = hasBtn and textW >= 320
     f.title:SetWidth(textW - 50)
     f.body:SetWidth(textW - (btnBeside and 126 or 24))
     local height = 54 + (f.body:GetStringHeight() or 14)
     if hasBtn and not btnBeside then height = height + 28 end
-    f:SetHeight(math.max(74, math.floor(height)))
+    f:SetHeight(math.max(76, math.floor(height)))
 
     local wasShown = f:IsShown()
     f:SetAlpha(1)

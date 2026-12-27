@@ -16,7 +16,7 @@ jobs:
       - name: Package DuoQuestGuard.zip
         run: |
           mkdir -p dist/DuoQuestGuard
-          cp DuoQuestGuard.toc EscortData.lua DuoQuestGuard.lua README.md LICENSE dist/DuoQuestGuard/
+          cp -r Icons DuoQuestGuard.toc EscortData.lua DuoQuestGuard.lua README.md LICENSE dist/DuoQuestGuard/
           cd dist && zip -r ../DuoQuestGuard.zip DuoQuestGuard/
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
