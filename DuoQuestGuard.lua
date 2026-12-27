@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.7.5"
+local VERSION = "1.7.6"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -40,9 +40,24 @@ local function safe(fn, ...)
     return a, b, c, d, e, f, g, h
 end
 
+-- Values the client hides from addons ("secret") raise an error as soon as they are tested or compared
+local function isSecret(v)
+    return issecretvalue and issecretvalue(v) and true or false
+end
+
+-- First name only. Forever names the sender of an addon message with the surname ("Moo Steakhouse"),
+-- while UnitName's first return is just "Moo": without this no peer ever matches a party unit, and our
+-- own messages echoed by the party channel look like they came from a partner.
 local function shortName(name)
-    if not name then return "" end
-    return name:match("^([^%-]+)") or name
+    if isSecret(name) or type(name) ~= "string" then return "" end
+    return name:match("^([^%-%s]+)") or name
+end
+
+-- safe() for yes/no unit checks; a hidden answer counts as no
+local function check(fn, ...)
+    local v = safe(fn, ...)
+    if isSecret(v) then return false end
+    return v and true or false
 end
 
 local function ensureDB()
@@ -453,22 +468,22 @@ local function getPartyUnitsStatus()
         if UnitExists(unit) then
             local name = shortName(UnitName(unit))
             if partnerState[name] then
-                if not UnitIsConnected(unit) then
+                if not check(UnitIsConnected, unit) then
                     out[name] = "OFFLINE"
-                elseif UnitIsDeadOrGhost(unit) then
+                elseif check(UnitIsDeadOrGhost, unit) then
                     out[name] = "DEAD"
                 else
                     -- CheckInteractDistance(unit, 4) is ~28 yards (safe escort accept radius).
                     -- Do NOT fall back to UnitInRange (40 yards!) when CheckInteractDistance exists.
                     local near = false
                     if CheckInteractDistance then
-                        near = safe(CheckInteractDistance, unit, 4) and true or false
+                        near = check(CheckInteractDistance, unit, 4)
                     elseif UnitInRange then
-                        near = (select(1, safe(UnitInRange, unit))) and true or false
+                        near = check(UnitInRange, unit)
                     end
                     if not near then
                         out[name] = "FAR"
-                    elseif UnitAffectingCombat and safe(UnitAffectingCombat, unit) then
+                    elseif check(UnitAffectingCombat, unit) then
                         out[name] = "COMBAT"
                     else
                         out[name] = "READY"
@@ -1533,6 +1548,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         checkMyQuestCompletionsAndProgress()
         scheduleQuestSync()
     elseif event == "CHAT_MSG_ADDON" then
+        if isSecret(arg2) or isSecret(arg4) then return end
         if arg1 == PREFIX and (arg3 == "PARTY" or arg3 == "RAID") then
             handleAddonMessage(arg4, arg2 or "")
         end

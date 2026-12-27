@@ -74,7 +74,10 @@ C_QuestLog = {
 IsInGroup = function() return PARTY > 0 end
 GetNumSubgroupMembers = function() return PARTY end
 UnitExists = function() return PARTY > 0 end
-UnitName = function(u) return u == "player" and "Moo" or "Julie" end
+-- as on Forever: the surname is a second return, but addon messages carry the full name
+UnitName = function(u) if u == "player" then return "Moo", "Steakhouse" end return "Julie", "Totem" end
+SECRET = {}
+issecretvalue = function(v) return v == SECRET end
 UnitIsConnected = function() return ONLINE end
 UnitIsDeadOrGhost = function() return false end
 CheckInteractDistance = function() return false end
@@ -126,7 +129,7 @@ function TICK()
 end
 function RUN(sec) for _ = 1, sec * 10 do TICK() end end
 function EV(...) DuoQuestGuardFrame._OnEvent(DuoQuestGuardFrame, ...) end
-function MSG(m) EV("CHAT_MSG_ADDON", "DQG1", m, "PARTY", "Julie-PvP") end
+function MSG(m) EV("CHAT_MSG_ADDON", "DQG1", m, "PARTY", SENDER or "Julie Totem") end
 function COUNT(prefix) local n = 0 for _, m in ipairs(SENT) do if m:find(prefix, 1, true) == 1 then n = n + 1 end end return n end
 -- finish quest q as WoW+RXP would report it
 function FINISH(q) QUESTS[q].done = true; EV("QUEST_LOG_UPDATE"); MARK(q) end
@@ -355,6 +358,31 @@ def partner_arriving_autostarts():
     assert "Auto-starting" in lua.eval("TEXTS()")
     lua.execute("RUN(2)")
     assert lua.eval("#LOG") == 1
+
+
+@test
+def sender_name_formats_match_the_party_unit():
+    for sender in ("Julie Totem", "Julie-Totem", "Julie", "Julie Totem-PvP"):
+        lua = client("10")
+        lua.execute("PARTY = 0; EV('GROUP_ROSTER_UPDATE'); PARTY = 1; SENDER = '%s'; MSG('SY|1|1|10')" % sender)
+        lua.execute(ESCORT + DETAIL_EV)
+        assert "Waiting for Julie (" in lua.eval("TEXTS()"), sender
+
+
+@test
+def own_echo_is_not_a_partner():
+    lua = client("10")
+    lua.execute("SENDER = 'Moo Steakhouse'; MSG('ESC_CHK|435|Title'); MSG('SY|1|1|10')")
+    assert not lua.eval("BANNER()")
+    assert lua.eval("COUNT('ESC_RES')") == 0
+
+
+@test
+def hidden_values_do_not_raise():
+    lua = client("10")
+    lua.execute("CheckInteractDistance = function() return SECRET end")
+    lua.execute(ESCORT + DETAIL_EV + "EV('CHAT_MSG_ADDON', 'DQG1', SECRET, 'PARTY', SECRET)")
+    assert "Waiting for Julie (too far away)" in lua.eval("TEXTS()")
 
 
 failed = 0
