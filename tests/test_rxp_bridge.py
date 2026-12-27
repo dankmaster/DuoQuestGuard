@@ -41,6 +41,12 @@ meta.__index = function(t, k)
     if k == "Show" then return function(s) s._shown = true end end
     if k == "Hide" then return function(s) s._shown = false end end
     if k == "SetText" then return function(s, v) s._text = v end end
+    if k == "SetParent" then return function(s, p) s._parent = p or false end end
+    if k == "GetParent" then return function(s) return rawget(s, "_parent") or nil end end
+    if k == "SetPoint" then return function(s, ...) s._point = { ... } end end
+    if k == "GetEffectiveScale" then return function() return 1 end end
+    if k == "GetWidth" then return function() return 1000 end end
+    if k == "GetCenter" then return function(s) return rawget(s, "_cx") end end
     if k == "SetScript" then return function(s, e, f) s["_" .. e] = f end end
     if k:find("^Create") then return function() return NewFrame() end end
     if k:find("^[A-Z]") then return function() end end
@@ -116,7 +122,7 @@ function TICK()
     if a.nextStep then a.SetStep(a.nextStep); a.questAutoAccept = true; a.nextStep = false
     elseif a.loadNextStep then a.loadNextStep = false; a.SetStep(a.GetGuideProgress() + 1); a.questAutoAccept = true
     elseif a.updateSteps then a.UpdateStepCompletion() end
-    if a.questAutoAccept then a.questAutoAccept = false; if DETAIL then a.QuestAutomation(nil, "QUEST_DETAIL") end end
+    if a.questAutoAccept then a.questAutoAccept = false; a.QuestAutomation() end
 end
 function RUN(sec) for _ = 1, sec * 10 do TICK() end end
 function EV(...) DuoQuestGuardFrame._OnEvent(DuoQuestGuardFrame, ...) end
@@ -133,6 +139,7 @@ function GUIDE(...)
     RXPNS.currentGuide = g; RXPNS.SetStep(1); RUN(0.2)
 end
 function STEP() return RXPCData.currentStep, RXPNS.currentGuide.steps[RXPCData.currentStep].active end
+function TEXTS() local b = DuoQuestGuardBanner; return b.tag._text .. " | " .. b.title._text .. " | " .. b.body._text end
 function BANNER() return DuoQuestGuardBanner and DuoQuestGuardBanner._shown or false end
 """
 
@@ -310,6 +317,44 @@ def normal_quest_and_known_partner_accept_directly():
     lua = client("10")
     lua.execute(ESCORT.replace("435", "77") + DETAIL_EV.replace("435", "77"))
     assert lua.eval("LOG[1]") == "accept"
+
+
+@test
+def escort_wait_is_shown_next_to_dialogueui():
+    for cx, side in ((800, "BOTTOMRIGHT"), (200, "BOTTOMLEFT")):
+        lua = client("10")
+        lua.execute(ESCORT)
+        # DialogueUI opens its window after our handler ran
+        lua.execute(DETAIL_EV.replace("RUN(0.5);", ""))
+        lua.execute("DUIQuestFrame = NewFrame(); DUIQuestFrame:Show(); DUIQuestFrame._cx = %d; RUN(0.5)" % cx)
+        assert lua.eval("DuoQuestGuardBanner:GetParent()") is None, "still inside the hidden UIParent"
+        assert lua.eval("DuoQuestGuardBanner._point[1]") == side
+        assert lua.eval("DuoQuestGuardBanner._point[2] == DUIQuestFrame")
+        text = lua.eval("TEXTS()")
+        for part in ("ESCORT QUEST", "Waiting for Julie (too far away)", "Title", "RestedXP paused"):
+            assert part in text, text
+        # closing the dialog removes it; the next banner is back in UIParent
+        lua.execute("DUIQuestFrame:Hide(); EV('QUEST_FINISHED')")
+        assert not lua.eval("BANNER()")
+        lua.execute("SlashCmdList.DUOQUESTGUARD('test')")
+        assert lua.eval("DuoQuestGuardBanner:GetParent() == UIParent")
+
+
+@test
+def escort_banner_without_dialogueui_stays_put():
+    lua = client("10")
+    lua.execute(ESCORT + DETAIL_EV)
+    assert lua.eval("BANNER() and DuoQuestGuardBanner:GetParent() == UIParent")
+    assert "Waiting for Julie" in lua.eval("TEXTS()")
+
+
+@test
+def partner_arriving_autostarts():
+    lua = client("10")
+    lua.execute(ESCORT + DETAIL_EV + "MSG('ESC_RES|435|NEED'); CheckInteractDistance = function() return true end; MSG('ESC_RES|435|NEED')")
+    assert "Auto-starting" in lua.eval("TEXTS()")
+    lua.execute("RUN(2)")
+    assert lua.eval("#LOG") == 1
 
 
 failed = 0

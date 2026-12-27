@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.7.4"
+local VERSION = "1.7.5"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -583,6 +583,32 @@ end
 local function applyBannerLayout(f)
     local db = ensureDB()
     local sc = math.max(0.65, math.min(1.50, tonumber(db.bannerScale) or 1.0))
+
+    -- DialogueUI hides UIParent (and everything in it) while a quest dialog is open, so an escort
+    -- banner must leave UIParent and sit next to the dialog, or nobody sees why we are waiting.
+    local dialog = f.isEscortCheck and _G.DUIQuestFrame
+    f.onDialog = (dialog and dialog:IsShown()) and true or false
+    if f.onDialog then
+        local uiScale = UIParent:GetEffectiveScale() or 1
+        if f:GetParent() ~= nil then f:SetParent(nil) end
+        f:SetFrameStrata("FULLSCREEN_DIALOG")
+        f:SetScale(sc * uiScale)
+        f:SetWidth(446)
+        f:ClearAllPoints()
+        local cx = dialog:GetCenter()
+        local onRight = cx and cx * dialog:GetEffectiveScale() > UIParent:GetWidth() * uiScale / 2
+        if onRight then
+            f:SetPoint("BOTTOMRIGHT", dialog, "BOTTOMLEFT", -12, 24)
+        else
+            f:SetPoint("BOTTOMLEFT", dialog, "BOTTOMRIGHT", 12, 24)
+        end
+        return
+    end
+    if f:GetParent() ~= UIParent then
+        f:SetParent(UIParent)
+        f:SetFrameStrata("DIALOG")
+    end
+
     f:SetScale(sc)
     f:ClearAllPoints()
 
@@ -616,7 +642,7 @@ local BANNER_STYLES = {
         accent = { 0.95, 0.24, 0.22 },
         title  = { 1.00, 0.34, 0.30 },
         icon   = "Interface\\DialogFrame\\UI-Dialog-Icon-AlertNew",
-        tag    = "ESCORT GUARD",
+        tag    = "ESCORT QUEST - WAITING FOR PARTNER",
     },
     alert = {
         accent = { 0.96, 0.75, 0.16 },
@@ -671,6 +697,7 @@ local function ensureBanner()
 
     f:SetScript("OnDragStart", function(self)
         local db = ensureDB()
+        if self.onDialog then return end -- placed next to the quest dialog, keep the saved position
         if not db.locked or (IsShiftKeyDown and IsShiftKeyDown()) then
             self:StartMoving()
             self._dragging = true
@@ -828,8 +855,9 @@ local function ensureBanner()
     return f
 end
 
-showBanner = function(level, heading, text, durationSec, btnLabel, btnOnClick)
+showBanner = function(level, heading, text, durationSec, btnLabel, btnOnClick, isEscortCheck)
     local f = ensureBanner()
+    f.isEscortCheck = isEscortCheck
     local st = BANNER_STYLES[level] or BANNER_STYLES.info
 
     f.accent:SetColorTexture(st.accent[1], st.accent[2], st.accent[3], 0.95)
@@ -881,6 +909,30 @@ showBanner = function(level, heading, text, durationSec, btnLabel, btnOnClick)
     end
 end
 
+-- The escort dialog closed or the quest was accepted: its banner has nothing more to say
+local function hideEscortCheckBanner()
+    if alertFrame and alertFrame.isEscortCheck then alertFrame:Hide() end
+end
+
+local WAIT_REASONS = {
+    FAR = "too far away",
+    DEAD = "dead",
+    COMBAT = "in combat",
+    OFFLINE = "offline",
+}
+
+local function showEscortWaitBanner(title, blockers, rxpPaused, durationSec, isEscortCheck)
+    showBanner(
+        "warn",
+        "Waiting for " .. table.concat(blockers, ", "),
+        string.format("[%s] is an escort quest, so it is not accepted yet%s. %s", title,
+            rxpPaused and " (RestedXP paused)" or "",
+            ensureDB().autoStartEscort and "It starts by itself when everyone is close and ready."
+                or "Accept when everyone is close and ready."),
+        durationSec, nil, nil, isEscortCheck
+    )
+end
+
 -- Evaluate current activeEscortCheck against real party range + confirmed partner responses (NEED/HAVE/DONE)
 local function renderEscortCheckBanner(playAudio)
     if not activeEscortCheck then return end
@@ -906,23 +958,18 @@ local function renderEscortCheckBanner(playAudio)
             if ustate == "READY" then
                 readyNeed[#readyNeed + 1] = name
             else
-                blockers[#blockers + 1] = name .. " (" .. ustate .. ")"
+                blockers[#blockers + 1] = name .. " (" .. (WAIT_REASONS[ustate] or ustate) .. ")"
             end
         end
     end
 
     local db = ensureDB()
-    local rxpTag = activeEscortCheck.rxpPaused and " [RXP paused]" or ""
     if #blockers > 0 then
         cancelEscortAutoStart()
         activeEscortCheck.wasBlocked = true
         if playAudio then playAlertSound(true) end
-        showBanner(
-            "warn",
-            "HOLD ON! ESCORT QUEST" .. rxpTag .. ": " .. title,
-            "WAIT FOR: " .. table.concat(blockers, ", ") .. " — Do not click Accept yet!",
-            0 -- stays visible until partner arrives or dialog closes
-        )
+        -- stays visible until partner arrives or dialog closes
+        showEscortWaitBanner(title, blockers, activeEscortCheck.rxpPaused, 0, true)
     elseif #readyNeed > 0 then
         local justUnblocked = activeEscortCheck.wasBlocked
         activeEscortCheck.wasBlocked = false
@@ -963,7 +1010,8 @@ local function renderEscortCheckBanner(playAudio)
                 function()
                     cancelEscortAutoStart()
                     if activeEscortCheck then activeEscortCheck.autoStartCancelled = true end
-                end
+                end,
+                true
             )
         else
             showBanner(
@@ -975,7 +1023,8 @@ local function renderEscortCheckBanner(playAudio)
                 function()
                     cancelEscortAutoStart()
                     if AcceptQuest then safe(AcceptQuest) end
-                end
+                end,
+                true
             )
         end
     elseif #skippedDoneOrHave > 0 then
@@ -990,13 +1039,18 @@ local function renderEscortCheckBanner(playAudio)
             function()
                 cancelEscortAutoStart()
                 if AcceptQuest then safe(AcceptQuest) end
-            end
+            end,
+            true
         )
     end
 end
 
 local function startEscortRangeTicker()
     stopEscortTicker()
+    if C_Timer and C_Timer.After then
+        -- DialogueUI may open its window after we handled QUEST_DETAIL: move next to it right away
+        C_Timer.After(0.15, function() renderEscortCheckBanner(false) end)
+    end
     if C_Timer and C_Timer.NewTicker then
         -- Lightweight 1s live check ONLY while an escort dialog is open so initiator sees instant green "READY" when partner walks up!
         escortTicker = C_Timer.NewTicker(1.0, function()
@@ -1308,12 +1362,12 @@ local function shouldPauseRXPForEscort(titleOrId)
 end
 
 -- Partner turned out to have/have done the escort: let RXP retry the accept it was denied.
--- RXP re-runs QuestAutomation() on the open dialog when questAutoAccept is set.
+-- Name the event: without it RXP looks for Blizzard's QuestFrame, which DialogueUI keeps hidden.
 function ns.ResumeRXPAutoAccept(qid)
     local chk = activeEscortCheck
     if rxpAddonRef and chk and chk.qid == qid and chk.rxpPaused and not shouldPauseRXPForEscort(qid) then
         chk.rxpPaused = false
-        rxpAddonRef.questAutoAccept = true
+        safe(rxpAddonRef.QuestAutomation, rxpAddonRef, "QUEST_DETAIL")
     end
 end
 
@@ -1531,6 +1585,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         scanMyQuests()
         stopEscortTicker()
         activeEscortCheck = nil
+        hideEscortCheckBanner()
         if not inParty() or qid <= 0 then return end
         local qinfo = myQuests[qid]
         local title = (qinfo and qinfo.title) or getQuestTitleByID(qid)
@@ -1582,6 +1637,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
     elseif event == "QUEST_FINISHED" then
         activeEscortCheck = nil
         stopEscortTicker()
+        hideEscortCheckBanner()
     end
 end)
 
@@ -1773,9 +1829,7 @@ showConfigWindow = function()
         end)
         makeBtn("Test Escort", 156, 48, 130, function()
             playAlertSound(true)
-            showBanner("warn", "Rescue OOX-17/TN!",
-                "WAIT FOR: Partner (FAR) — Do not click Accept yet!",
-                10, "Accept Quest", function() end)
+            showEscortWaitBanner("Rescue OOX-17/TN!", { "Partner (too far away)" }, true, 10)
         end)
         makeBtn("Quest Diff", 294, 48, 130, printQuestDiff)
 
@@ -1892,14 +1946,7 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
         print(string.format("|cff00ff99[DuoQuestGuard]|r Banner scale set to %d%%.", math.floor(sc * 100 + 0.5)))
     elseif cmd == "test" then
         playAlertSound(true)
-        showBanner(
-            "warn",
-            "HOLD ON! ESCORT QUEST: Rescue OOX-17/TN!",
-            "WAIT FOR: Partner (FAR) — Do not click Accept yet! (Drag banner to reposition)",
-            10,
-            "Accept Quest",
-            function() print("|cff00ff99[DuoQuestGuard]|r Test button clicked!") end
-        )
+        showEscortWaitBanner("Rescue OOX-17/TN!", { "Partner (too far away)" }, true, 10)
     else
         local peers = {}
         for who in pairs(partnerState) do peers[#peers + 1] = who end
