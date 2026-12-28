@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.8.2"
+local VERSION = "1.9.0"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -32,6 +32,7 @@ local partnerWaitingOnMe = {}   -- [qid] = true (send live progress updates only
 local dismissedReadyCheck = {}  -- [qid] = true (ready-check settled: Move On, everyone done, or no reply)
 local prevQuestComplete = {}    -- [qid] = bool
 local rxpAddonRef = nil
+local partnerClassQuests = {}   -- [qid] = "WARLOCK": the partner's quest log lists it under their class
 
 local function safe(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -141,6 +142,111 @@ local function getQuestTitleByID(qid)
         if t and t ~= "" then return t end
     end
     return "Quest #" .. tostring(qid)
+end
+
+---------------------------------------------------------------------------
+-- Can this character take the quest at all? Questie (optional) knows class, race, level, profession
+-- and quest-chain requirements and checks them against our own character.
+---------------------------------------------------------------------------
+
+local function questieModule(name)
+    -- Before Questie is ready it answers "wrong class" to everything, and remembers that answer
+    if not (QuestieLoader and Questie and Questie.API and Questie.API.isReady) then return nil end
+    return safe(QuestieLoader.ImportModule, QuestieLoader, name)
+end
+
+-- Calls module:method(...) and returns the answer only when it is a non-empty text
+local function questieText(moduleName, method, ...)
+    local m = questieModule(moduleName)
+    local text = m and safe(m[method], m, ...)
+    return type(text) == "string" and text ~= "" and text or nil
+end
+
+local function firstUnfinishedQuest(ids)
+    for _, id in ipairs(type(ids) == "table" and ids or {}) do
+        id = math.abs(id)
+        if not isQuestCompleted(id) then
+            local db = questieModule("QuestieDB")
+            local name = db and safe(db.QueryQuestSingle, id, "name")
+            return "[" .. (name or getQuestTitleByID(id)) .. "]"
+        end
+    end
+    return "an earlier quest"
+end
+
+local function professionText(skill)
+    local name = type(skill) == "table" and questieText("QuestieProfessions", "GetProfessionName", skill[1])
+    return name or "a profession"
+end
+
+-- Returns nil when we can take it (or nobody knows), otherwise kind, reason, class name:
+--   "never" = not for this character (class, race, faction, outgrown)
+--   "later" = the game refuses it for now (level, profession)
+--   "chain" = Questie thinks something else comes first. It can be wrong, so sharing is still tried.
+local function whyNotForMe(qid)
+    local QDB = questieModule("QuestieDB")
+    local missing, state = {}, nil
+    if QDB then
+        local _, _, st, reqs = safe(QDB.IsDoableVerbose, qid, true, true, true)
+        state = st
+        for _, req in ipairs(type(reqs) == "table" and reqs or {}) do
+            if not req.isMet then missing[req.field] = req.value or true end
+        end
+    end
+
+    if missing.requiredClasses then
+        local names = questieText("QuestieLib", "GetClassString", missing.requiredClasses)
+        return "never", (names or "Another class") .. " only", names and not names:find(",") and names or nil
+    end
+    local token = partnerClassQuests[qid]
+    if token and UnitClass and select(2, UnitClass("player")) ~= token then
+        local name = LOCALIZED_CLASS_NAMES_MALE and LOCALIZED_CLASS_NAMES_MALE[token] or token
+        return "never", name .. " only", name
+    end
+    if missing.requiredRaces then
+        local names = questieText("QuestieLib", "GetRaceString", missing.requiredRaces)
+        return "never", (names or "Another race") .. " only"
+    end
+    if missing.requiredMaxLevel then
+        return "never", string.format("Only up to level %d", missing.requiredMaxLevel)
+    end
+
+    if missing.requiredLevel then
+        return "later", string.format("You need level %d", missing.requiredLevel)
+    end
+    local skill = missing.requiredSkill
+    if skill then
+        return "later", string.format("You need %s %d", professionText(skill), type(skill) == "table" and skill[2] or 1)
+    end
+    if missing.requiredRanks then
+        return "later", "You need a higher rank in " .. professionText(missing.requiredRanks[1])
+    end
+    if missing.requiredSpecialization then
+        local name = questieText("QuestieProfessions", "GetSpecializationName", missing.requiredSpecialization)
+        return "later", "You need " .. (name or "a profession specialization")
+    end
+
+    local before = missing.preQuestGroup or missing.preQuestSingle
+    if before and not missing.preQuestGroup then
+        -- One of these is enough; Questie can leave out those only the other faction gets
+        local journey = questieModule("JourneyPrerequisites")
+        before = journey and safe(journey.GetOneOf, qid) or before
+    end
+    if before then return "chain", "You need to finish " .. firstUnfinishedQuest(before) .. " first" end
+    local start = missing.parentQuest or missing.availableStartingWith
+    if start then return "chain", "You need to pick up " .. firstUnfinishedQuest({ start }) .. " first" end
+    if missing.requiredMinRep then return "chain", "Your reputation is too low" end
+    if missing.requiredMaxRep then return "chain", "Your reputation is too high" end
+    local S = QDB and QDB.DoableStates
+    if S and state then
+        if state == S.EXCLUSIVE_COMPLETED or state == S.EXCLUSIVE_IN_QUEST_LOG then
+            return "chain", "You took another version of it"
+        elseif state == S.NEXTQUESTINCHAIN_ACTIVE_OR_COMPLETED or state == S.BREADCRUMB_FOLLOWUP then
+            return "chain", "You are already past it"
+        end
+    end
+    -- Event, daily and "hidden by Questie" answers are ignored: the partner just got the quest
+    return nil
 end
 
 local function getQuestProgressInfo(qid)
@@ -370,14 +476,18 @@ local function scanMyQuests()
     local qmap = {}
     if C_QuestLog and C_QuestLog.GetNumQuestLogEntries and C_QuestLog.GetInfo then
         local n = safe(C_QuestLog.GetNumQuestLogEntries) or 0
+        local myClass = UnitClass and UnitClass("player")
+        local header
         for i = 1, n do
             local info = safe(C_QuestLog.GetInfo, i)
+            if info and info.isHeader then header = info.title end
             if info and not info.isHeader and not info.isHidden and info.questID and info.questID > 0 then
                 local pushable = false
                 if C_QuestLog.IsPushableQuest then
                     pushable = safe(C_QuestLog.IsPushableQuest, info.questID) and true or false
                 end
-                qmap[info.questID] = { title = info.title or ("Quest #" .. info.questID), pushable = pushable }
+                qmap[info.questID] = { title = info.title or ("Quest #" .. info.questID), pushable = pushable,
+                    classQuest = header ~= nil and header == myClass }
             end
         end
     elseif GetNumQuestLogEntries and GetQuestLogTitle then
@@ -959,7 +1069,7 @@ local function renderEscortCheckBanner(playAudio)
         local knownDone = (resp == "DONE") or (ps and ps.completed and qid > 0 and ps.completed[qid])
         local knownHave = (resp == "HAVE") or (ps and ps.quests and qid > 0 and ps.quests[qid])
         if knownDone then
-            skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (already done)"
+            skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (does not need it)"
         elseif knownHave then
             skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (already has quest)"
         else
@@ -1174,8 +1284,8 @@ local function handleAddonMessage(sender, msg)
         local status = "NEED"
         if myQuests[qid] then
             status = "HAVE"
-        elseif isQuestCompleted(qid) then
-            status = "DONE"
+        elseif isQuestCompleted(qid) or whyNotForMe(qid) == "never" then
+            status = "DONE" -- nothing to wait for; older versions understand it too
         end
         sendParty(string.format("ESC_RES|%d|%s", qid, status))
         if db.escortGuard and status == "NEED" then
@@ -1207,7 +1317,7 @@ local function handleAddonMessage(sender, msg)
         local qid = tonumber(qidStr) or 0
         title = (title and title ~= "" and title) or getQuestTitleByID(qid)
         scanMyQuests()
-        if db.popupAlarm and not myQuests[qid] and not isQuestCompleted(qid) then
+        if db.popupAlarm and not myQuests[qid] and not isQuestCompleted(qid) and whyNotForMe(qid) ~= "never" then
             playAlertSound(true)
             showBanner(
                 "alert",
@@ -1221,6 +1331,10 @@ local function handleAddonMessage(sender, msg)
             )
         end
 
+    elseif cmd == "CLS" then
+        local qidStr, token = rest:match("^(%d+)|(%u+)$")
+        if qidStr then partnerClassQuests[tonumber(qidStr)] = token end
+
     elseif cmd == "ACC" then
         local qidStr, pushStr, title = rest:match("^(%d+)|([01])|(.*)$")
         local qid = tonumber(qidStr) or 0
@@ -1229,22 +1343,41 @@ local function handleAddonMessage(sender, msg)
             scanMyQuests()
             if db.syncEnabled and not myQuests[qid] and not isQuestCompleted(qid) then
                 title = (title and title ~= "" and title) or getQuestTitleByID(qid)
-                if pushStr == "1" then
+                local kind, reason, className = whyNotForMe(qid)
+                if kind == "never" then
+                    -- Good to know, nothing to do: no sound and no share request
+                    showBanner(
+                        "info",
+                        string.format("%s picked up a %squest", who, className and (className .. " ") or ""),
+                        string.format("[%s] — %s, so not for you.", title, reason),
+                        5
+                    )
+                elseif kind == "later" then
+                    playAlertSound(false)
+                    showBanner(
+                        "info",
+                        who .. " picked up a quest",
+                        string.format("[%s] — %s for this one.", title, reason),
+                        8
+                    )
+                elseif pushStr == "1" then
                     expectedSharedQuests[qid] = { who = who, title = title, expiresAt = GetTime() + 30 }
                     sendParty(string.format("NEED_SHARE|%d|%s", qid, title:sub(1, 80)))
                     playAlertSound(false)
                     showBanner(
                         "info",
                         who .. " picked up a quest",
-                        string.format("[%s] — Requesting share from %s...", title, who),
-                        6
+                        string.format("[%s] — Requesting share from %s...%s", title, who,
+                            reason and (" " .. reason .. ", so it may not work.") or ""),
+                        reason and 9 or 6
                     )
                 else
                     playAlertSound(false)
                     showBanner(
                         "info",
                         who .. " picked up a quest",
-                        string.format("[%s] — Not shareable; grab it from the NPC!", title),
+                        string.format(reason and "[%s] — %s. Not shareable, so it comes from the NPC."
+                            or "[%s] — Not shareable; grab it from the NPC!", title, reason),
                         9
                     )
                 end
@@ -1281,7 +1414,8 @@ local function handleAddonMessage(sender, msg)
         local qid = tonumber(qidStr) or 0
         if db.questItemAlert and itemID > 0 and qid > 0 then
             scanMyQuests()
-            if not myQuests[qid] and not isQuestCompleted(qid) and not hasItemInBags(itemID) then
+            if not myQuests[qid] and not isQuestCompleted(qid) and not hasItemInBags(itemID)
+                and whyNotForMe(qid) ~= "never" then
                 itemName = (itemName and itemName ~= "" and itemName) or ("Item #" .. tostring(itemID))
                 playAlertSound(false)
                 showBanner(
@@ -1602,6 +1736,9 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         if ns.IsEscortQuest(qid, title, "") then
             sendParty(string.format("ESC_GO|%d|%s", qid, title:sub(1, 80)))
         else
+            if qinfo and qinfo.classQuest then
+                sendParty(string.format("CLS|%d|%s", qid, (select(2, UnitClass("player")))))
+            end
             sendParty(string.format("ACC|%d|%d|%s", qid, pushable, title:sub(1, 80)))
         end
     elseif event == "QUEST_TURNED_IN" then
@@ -1675,7 +1812,9 @@ local function printQuestDiff()
         end
         for qid in pairs(pQ) do
             if not myQuests[qid] then
-                local doneTag = isQuestCompleted(qid) and " (you already completed)" or ""
+                local _, reason = whyNotForMe(qid)
+                local doneTag = isQuestCompleted(qid) and " (you already completed)"
+                    or reason and (" (" .. reason .. ")") or ""
                 onlyThem[#onlyThem + 1] = getQuestTitleByID(qid) .. doneTag
             end
         end
