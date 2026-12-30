@@ -14,6 +14,8 @@ Built for duos and small groups who never want to accidentally start an escort q
      - **Red warning banner + sound** if your partner is too far / dead / in combat.
      - **Green ready banner** if everyone is right next to you.
      - Simultaneously sends a silent ping to your partner's screen telling them to get close before you click Accept.
+   - **In the quest window (DialogueUI):** a small scroll under the quest says how it stands for each party member: needs it, already has it, has done it, cannot take it, or is not finished yet when you hand in. It uses their DuoQuestGuard, Questie's party data and the game's own quest check.
+
 2. **Escort-Popup Alarm (`QUEST_ACCEPT_CONFIRM`):**
    - When your partner starts an escort quest, displays a prominent **gold alarm banner + sound** so you never miss WoW's small default escort accept popup.
 3. **Silent Real-Time Duo Quest-Sync:**

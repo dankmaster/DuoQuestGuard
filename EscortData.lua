@@ -27,6 +27,13 @@ ns.ESCORT_QUESTS = {
     [1719] = "The Affray",
     [1860] = "Speak with Jennea",
     -- Mid-level (30-50)
+    [731]  = "The Absent Minded Prospector",
+    [945]  = "Therylune's Escape",
+    [2078] = "Gyromast's Revenge",
+    -- New in Forever
+    [98430] = "The Longwalkers",
+    [99123] = "Lost in the Shadows",
+    [99144] = "Seeking Refuge",
     [2742] = "Rin'ji is Trapped!",
     [2767] = "Rescue OOX-22/FE!",
     [2845] = "Wandering Shay",
@@ -81,9 +88,13 @@ ns.ESCORT_PATTERNS = {
     "get me out of here",
     "rescue oox",
     "help me escape",
+    "aid me in escaping",
     "guide me ",
     "watch my back",
 }
+
+-- "Help Bareth Dawnstone escape Crusader's Outpost": the objective says it plainer than the story does
+ns.ESCORT_OBJECTIVES = { "^help [%a' %-]+ escape", "^help [%a' %-]+ to safety", "^get [%a' %-]+ to safety", "^lead [%a' %-]+ to safety" }
 
 function ns.LearnEscortTitle(title)
     if type(title) ~= "string" or title == "" then return end
@@ -92,7 +103,7 @@ function ns.LearnEscortTitle(title)
     DuoQuestGuardDB.learnedEscortTitles[title:lower()] = true
 end
 
-function ns.IsEscortQuest(questID, title, questText)
+function ns.IsEscortQuest(questID, title, questText, objective)
     if questID and questID > 0 and ns.ESCORT_QUESTS[questID] then
         return true, "known-id"
     end
@@ -113,6 +124,11 @@ function ns.IsEscortQuest(questID, title, questText)
                 return true, "text-match"
             end
         end
+    end
+    if type(objective) == "string" then
+        local text = objective:lower():match("^%s*(.*)$")
+        for _, pat in ipairs(ns.ESCORT_OBJECTIVES) do if text:find(pat) then return true, "objective" end end
+        for _, pat in ipairs(ns.ESCORT_PATTERNS) do if text:find(pat, 1, true) then return true, "objective" end end
     end
     return false, nil
 end

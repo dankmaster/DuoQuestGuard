@@ -326,7 +326,7 @@ def normal_quest_and_known_partner_accept_directly():
 def escort_wait_is_shown_next_to_dialogueui():
     for cx, side in ((800, "BOTTOMRIGHT"), (200, "BOTTOMLEFT")):
         lua = client("10")
-        lua.execute(ESCORT)
+        lua.execute(ESCORT + "DuoQuestGuardDB.questView = false;")
         # DialogueUI opens its window after our handler ran
         lua.execute(DETAIL_EV.replace("RUN(0.5);", ""))
         lua.execute("DUIQuestFrame = NewFrame(); DUIQuestFrame:Show(); DUIQuestFrame._cx = %d; RUN(0.5)" % cx)
@@ -341,6 +341,135 @@ def escort_wait_is_shown_next_to_dialogueui():
         assert not lua.eval("BANNER()")
         lua.execute("SlashCmdList.DUOQUESTGUARD('test')")
         assert lua.eval("DuoQuestGuardBanner:GetParent() == UIParent")
+
+
+VIEW = """
+DUIQuestFrame = NewFrame(); DUIQuestFrame:Show(); DUIQuestFrame._cx = 800
+function VIEW()
+    local f = DuoQuestGuardQuestView
+    if not (f and f._shown) then return "" end
+    local out = {}
+    for _, r in ipairs(f.rows) do if r.text._on then out[#out + 1] = r.text._text .. (r.sub._on and " / " .. r.sub._text or "") end end
+    return table.concat(out, "; ")
+end
+local make = NewFrame
+function NewFrame() local f = make(); f.SetShown = function(s, v) s._on, s._shown = v, v end; return f end
+UnitExists = function(u) return u == "party1" end
+"""
+
+
+def ask(lua, event="QUEST_DETAIL", qid=500, answer=None, text="Kill ten rats."):
+    lua.execute("QID, TEXT = %d, '%s'; NOW = NOW + 5; SENT = {}; EV('%s')" % (qid, text, event))
+    if answer:
+        lua.execute("MSG('QST_RES|%d|%s')" % (qid, answer))
+    lua.execute("RUN(0.3)")
+    return lua.eval("VIEW()")
+
+
+@test
+def quest_window_says_how_it_stands_for_the_partner():
+    lua = client("10")
+    lua.execute(VIEW)
+    for answer, want in (
+        (None, "Julie does not have this quest yet"),
+        ("NEED|0|", "Julie does not have this quest yet"),
+        ("HAVE|0|Rats 3/10", "Julie already has this quest"),
+        ("HAVE|1|", "Julie has finished this quest and only has to hand it in"),
+        ("DONE|0|", "Julie has already done this quest"),
+        ("NEVER|0|Warlock only", "This quest is not for Julie / Warlock only."),
+        ("LATER|0|You need level 12", "Julie cannot take this quest yet / They need level 12."),
+    ):
+        got = ask(lua, answer=answer)
+        assert got == want, (answer, got)
+        assert lua.eval("COUNT('QST_CHK|500')") == 1
+    for answer, want in (
+        ("HAVE|0|Rats 3/10", "Julie is not finished yet / Left: Rats 3/10"),
+        ("HAVE|1|", "Julie is finished too"),
+        ("DONE|0|", "Julie has already handed it in"),
+        ("NEED|0|", "Julie does not have this quest"),
+        ("NEVER|0|Warlock only", ""),
+    ):
+        got = ask(lua, "QUEST_COMPLETE", answer=answer)
+        assert got == want, (answer, got)
+    for event in ("QUEST_FINISHED", "GOSSIP_SHOW", "QUEST_ACCEPTED"):
+        assert ask(lua, answer="DONE|0|")
+        lua.execute("EV('%s', 500)" % event)
+        assert lua.eval("VIEW()") == "", event
+    ask(lua, answer="NEED|0|")
+    lua.execute("PARTY = 0; EV('GROUP_ROSTER_UPDATE')")
+    assert lua.eval("VIEW()") == ""
+    assert ask(lua) == "" and lua.eval("#SENT") == 0, "alone: nothing"
+
+
+@test
+def turned_in_or_taken_while_the_window_is_open():
+    lua = client("10")
+    lua.execute(VIEW)
+    ask(lua, answer="NEED|0|")
+    lua.execute("MSG('ACC|500|1|Rats')")
+    assert lua.eval("VIEW()") == "Julie already has this quest"
+    lua.execute("MSG('DONE|500')")
+    assert "already done" in lua.eval("VIEW()"), lua.eval("VIEW()")
+
+
+@test
+def what_the_game_and_questie_know_counts_too():
+    lua = client("10")
+    lua.execute(VIEW + "ON = false; C_QuestLog.IsUnitOnQuest = function(u, q) if u == 'party1' and q == 500 then return ON end end")
+    lua.execute("""LOGS = {}; Questie = { API = { isReady = true } }
+        QuestieLoader = { ImportModule = function(_, n) return n == "QuestieComms" and { remoteQuestLogs = LOGS } or {} end }""")
+    lua.execute("ON = true")
+    assert ask(lua) == "Julie already has this quest"
+    lua.execute("ON = false; LOGS[500] = { ['Julie Totem'] = { { fulfilled = 3, required = 8, finished = false } } }")
+    assert ask(lua, "QUEST_PROGRESS") == "Julie is not finished yet / Left: 3/8"
+    lua.execute("LOGS[500]['Julie Totem'][1].finished = true")
+    assert ask(lua, "QUEST_PROGRESS") == "Julie is finished too"
+    lua.execute("ON = SECRET; LOGS[500] = nil")
+    assert ask(lua) == "Julie does not have this quest yet", "a hidden answer is no answer"
+
+
+@test
+def somebody_without_the_addon():
+    lua = client("10")
+    lua.execute(VIEW + "GetObjectiveText = function() return OBJ end")
+    lua.execute("UnitName = function(u) if u == 'player' then return 'Moo' end return 'Bob' end")
+    assert ask(lua) == "", "nothing known and nothing to wait for"
+
+
+@test
+def seeking_refuge_is_an_escort_and_waits():
+    lua = client("10")
+    lua.execute(VIEW + "GetObjectiveText = function() return OBJ end; OBJ = \"Help Bareth Dawnstone escape Crusader's Outpost, and report his safety to Shari Stilwell in Brill.\"")
+    for qid in (99144, 77777):                 # by its number, and one like it by its text
+        lua.execute("RXPNS.questAccept = {}; LOG = {}")
+        got = ask(lua, qid=qid)
+        assert got == "Waiting for Julie, who is too far away / Does not have this quest yet. Starts when you are together.", got
+        assert not lua.eval("BANNER()"), "said twice"
+        assert lua.eval("COUNT('ESC_CHK|%d')" % qid) == 1
+        assert lua.eval("RXPNS.QuestAutoAccept(%d)" % qid) is False, "RestedXP must not take it"
+        assert lua.eval("#LOG") == 0
+        for answer in ("DONE|0|", "HAVE|0|", "NEVER|0|Alliance only", "LATER|0|You need level 12"):
+            got = ask(lua, qid=qid, answer=answer)
+            assert "Waiting" not in got and "Julie" in got, got
+        lua.execute("MSG('QST_RES|%d|NEED|0|')" % qid)
+        lua.execute("MSG('ESC_RES|%d|NEED'); CheckInteractDistance = function() return true end; MSG('ESC_RES|%d|NEED')" % (qid, qid))
+        assert "starts in a second" in lua.eval("VIEW()"), lua.eval("VIEW()")
+        lua.execute("DuoQuestGuardQuestView._OnClick(); RUN(2)")
+        assert lua.eval("#LOG") == 0 and lua.eval("VIEW()").endswith("You can accept now."), lua.eval("VIEW()")
+        lua.execute("EV('QUEST_FINISHED')")
+        ask(lua, qid=qid, answer="NEED|0|")
+        lua.execute("MSG('ESC_RES|%d|NEED'); RUN(2)" % qid)
+        assert lua.eval("LOG[1]") == "accept", "both close: starts by itself"
+        lua.execute("EV('QUEST_FINISHED'); CheckInteractDistance = function() return false end; NOW = NOW + 5")
+
+
+@test
+def answers_what_the_partner_asks():
+    lua = client("10")
+    lua.execute("QUESTS[5] = { obj = { { text = 'Rats: 3/10' } } }; QUESTS[6] = { done = true }; TURNEDIN[7] = true; SENT = {}")
+    for qid, want in ((5, "HAVE|0|Rats: 3/10"), (6, "HAVE|1|"), (7, "DONE|0|"), (8, "NEED|0|")):
+        lua.execute("MSG('QST_CHK|%d')" % qid)
+        assert lua.eval("SENT[#SENT]") == "QST_RES|%d|%s" % (qid, want), lua.eval("SENT[#SENT]")
 
 
 @test

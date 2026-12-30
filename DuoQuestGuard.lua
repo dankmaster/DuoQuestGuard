@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.9.0"
+local VERSION = "1.10.0"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -32,6 +32,7 @@ local partnerWaitingOnMe = {}   -- [qid] = true (send live progress updates only
 local dismissedReadyCheck = {}  -- [qid] = true (ready-check settled: Move On, everyone done, or no reply)
 local prevQuestComplete = {}    -- [qid] = bool
 local rxpAddonRef = nil
+local answers = {}              -- [qid] = { [who] = { state="NEED"|"HAVE"|"DONE"|"NEVER"|"LATER", done=bool, text="..." } }, asked when a quest window opens
 local partnerClassQuests = {}   -- [qid] = "WARLOCK": the partner's quest log lists it under their class
 
 local function safe(fn, ...)
@@ -74,6 +75,7 @@ local function ensureDB()
     if DuoQuestGuardDB.autoAcceptEscortPopup == nil then DuoQuestGuardDB.autoAcceptEscortPopup = true end
     if DuoQuestGuardDB.autoStartEscort == nil then DuoQuestGuardDB.autoStartEscort = true end
     if DuoQuestGuardDB.sharePrompt == nil then DuoQuestGuardDB.sharePrompt = true end
+    if DuoQuestGuardDB.questView == nil then DuoQuestGuardDB.questView = true end
     if DuoQuestGuardDB.sound == nil then DuoQuestGuardDB.sound = true end
     if DuoQuestGuardDB.locked == nil then DuoQuestGuardDB.locked = false end
     if type(DuoQuestGuardDB.anchorMode) ~= "string" then DuoQuestGuardDB.anchorMode = "free" end
@@ -656,6 +658,64 @@ local function scanBagsForQuestStartItems(announce)
     bagScanInitialized = true
 end
 
+---------------------------------------------------------------------------
+-- How a quest stands for the others in the party: their own DuoQuestGuard first, then what Questie has heard from theirs,
+-- and the game itself, which knows who is on a quest also without any addon.
+---------------------------------------------------------------------------
+
+-- On the quest?, finished?, "3/8" of the first thing that is left
+local function questieProgress(who, qid)
+    local comms = questieModule("QuestieComms")
+    local logs = comms and type(comms.remoteQuestLogs) == "table" and comms.remoteQuestLogs[qid]
+    for name, objectives in pairs(type(logs) == "table" and logs or {}) do
+        if shortName(name) == who and type(objectives) == "table" then
+            local left
+            for _, o in ipairs(objectives) do
+                if type(o) == "table" and not o.finished and not left then
+                    left = tostring(o.fulfilled or 0) .. "/" .. tostring(o.required or "?")
+                end
+            end
+            return true, objectives[1] ~= nil and not left, left or ""
+        end
+    end
+    return false, false, ""
+end
+
+local function partyUnit(who)
+    for i = 1, 4 do
+        local unit = "party" .. i
+        if check(UnitExists, unit) and shortName((safe(UnitName, unit))) == who then return unit end
+    end
+end
+
+-- "have" (then: finished?, what is left), "done", "never" and "later" (then nil and the reason), "need" (they said so),
+-- "missing" (not in their quest log) or "unknown"
+local function standing(who, qid)
+    if not qid or qid <= 0 then return "unknown" end
+    local a, ps, unit = answers[qid] and answers[qid][who], partnerState[who], partyUnit(who)
+    local state = a and a.state
+    if state == "DONE" then return "done" end
+    local onIt, finished, left = questieProgress(who, qid)
+    if state == "HAVE" then return "have", a.done or finished, a.text ~= "" and a.text or left end
+    if ps and ps.quests and ps.quests[qid] or onIt
+        or unit and C_QuestLog and check(C_QuestLog.IsUnitOnQuest, unit, qid) then
+        return "have", finished, left
+    end
+    if ps and ps.completed and ps.completed[qid] then return "done" end
+    if state == "NEVER" or state == "LATER" then return state:lower(), nil, a.text end
+    return state == "NEED" and "need" or ps and "missing" or "unknown"
+end
+
+-- Nothing to wait for with an escort
+local NO_WAIT = { have = "already has the quest", done = "has already done it", never = "it is not for them", later = "cannot take it yet" }
+
+local function answerFrom(who, qid, state, done, text)
+    answers[qid] = answers[qid] or {}
+    answers[qid][who] = { state = state, done = done or false, text = text or "" }
+end
+
+local renderQuestView                   -- true when the state is shown in the quest window itself
+
 local function cancelEscortAutoStart()
     if escortAutoStartTimer and escortAutoStartTimer.Cancel then
         escortAutoStartTimer:Cancel()
@@ -1039,8 +1099,15 @@ local WAIT_REASONS = {
     OFFLINE = "offline",
 }
 
+-- In the quest window when there is a place for it there, otherwise as a banner
+local function showEscortState(...)
+    if renderQuestView() then return hideEscortCheckBanner() end
+    showBanner(...)
+end
+
 local function showEscortWaitBanner(title, blockers, rxpPaused, durationSec, isEscortCheck)
-    showBanner(
+    local show = isEscortCheck and showEscortState or showBanner
+    show(
         "warn",
         "Waiting for " .. table.concat(blockers, ", "),
         string.format("[%s] is an escort quest, so it is not accepted yet%s. %s", title,
@@ -1065,13 +1132,10 @@ local function renderEscortCheckBanner(playAudio)
 
     for name, ustate in pairs(unitStates) do
         local resp = responses[name]
-        local ps = partnerState[name]
-        local knownDone = (resp == "DONE") or (ps and ps.completed and qid > 0 and ps.completed[qid])
-        local knownHave = (resp == "HAVE") or (ps and ps.quests and qid > 0 and ps.quests[qid])
-        if knownDone then
-            skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (does not need it)"
-        elseif knownHave then
-            skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (already has quest)"
+        local kind = standing(name, qid)
+        if resp == "DONE" and not NO_WAIT[kind] then kind = "done" elseif resp == "HAVE" and not NO_WAIT[kind] then kind = "have" end
+        if NO_WAIT[kind] then
+            skippedDoneOrHave[#skippedDoneOrHave + 1] = name .. " (" .. NO_WAIT[kind] .. ")"
         else
             if ustate == "READY" then
                 readyNeed[#readyNeed + 1] = name
@@ -1119,7 +1183,7 @@ local function renderEscortCheckBanner(playAudio)
                     if AcceptQuest then safe(AcceptQuest) end
                 end)
             end
-            showBanner(
+            showEscortState(
                 "ok",
                 "Everyone is ready",
                 string.format("[%s] starts in a second. Close and ready: %s.", title, table.concat(readyNeed, ", ")),
@@ -1132,7 +1196,7 @@ local function renderEscortCheckBanner(playAudio)
                 true
             )
         else
-            showBanner(
+            showEscortState(
                 "ok",
                 "Ready - you can accept now",
                 string.format("[%s] Close and ready: %s.", title, table.concat(readyNeed, ", ")),
@@ -1148,7 +1212,7 @@ local function renderEscortCheckBanner(playAudio)
     elseif #skippedDoneOrHave > 0 then
         activeEscortCheck.wasBlocked = false
         if playAudio then playAlertSound(false) end
-        showBanner(
+        showEscortState(
             "ok",
             "No need to wait",
             string.format("[%s] %s.", title, table.concat(skippedDoneOrHave, ", ")),
@@ -1177,6 +1241,191 @@ local function startEscortRangeTicker()
                 return
             end
             renderEscortCheckBanner(false)
+        end)
+    end
+end
+
+---------------------------------------------------------------------------
+-- In the quest window of DialogueUI: a small scroll under the large one says how the quest stands for the others. Drawn with
+-- DialogueUI's own parchment and fonts, in its theme. DialogueUI itself is not changed.
+---------------------------------------------------------------------------
+
+local view = nil                        -- { qid, giving = true when the quest is offered, false when it is handed in }
+local viewFrame, viewTicker = nil, nil
+local SHEET_LEFT, SHEET_RIGHT = 100 / 1024, 940 / 1024          -- of DialogueUI's parchment, 1024 x 2048
+local SHEET_ABOVE, SHEET_TOP, SHEET_BOTTOM, SHEET_BELOW = 100, 123, 1024, 1130
+local FAR_WORDS = { FAR = "too far away", DEAD = "dead", COMBAT = "in combat", OFFLINE = "offline" }
+local VIEW_COLORS = {                   -- on the brown parchment, and on the dark one
+    wait = { { 0.55, 0.11, 0.06 }, { 1.00, 0.42, 0.34 } },
+    good = { { 0.11, 0.36, 0.11 }, { 0.45, 0.86, 0.45 } },
+    info = { { 0.19, 0.17, 0.13 }, { 0.87, 0.86, 0.75 } },
+}
+
+-- "You need level 12" was said by them about themselves
+local function aboutThem(reason)
+    return (tostring(reason or ""):gsub("^You are ", "They are "):gsub("^You ", "They "):gsub("^Your ", "Their "))
+end
+
+-- icon, color, text, smaller text below it
+local function viewRow(who, range)
+    local kind, finished, more = standing(who, view.qid)
+    local chk = activeEscortCheck
+    local escort = view.giving and chk and chk.qid == view.qid and ensureDB().escortGuard
+    if kind ~= "have" and not NO_WAIT[kind] and escort and chk.responses[who] == "DONE" then kind = "done" end
+    more = more or ""
+    if not view.giving then
+        if kind == "done" then return "Ready", "good", who .. " has already handed it in" end
+        if kind == "have" and finished then return "Ready", "good", who .. " is finished too" end
+        if kind == "have" then return "Waiting", "wait", who .. " is not finished yet", more ~= "" and "Left: " .. more or nil end
+        if kind == "need" or kind == "missing" then return "Quest", "info", who .. " does not have this quest" end
+        return
+    end
+    local calm = escort and "No need to wait." or nil
+    if kind == "done" then return "Ready", "good", who .. " has already done this quest", calm end
+    if kind == "have" then
+        return "Ready", "good", finished and who .. " has finished this quest and only has to hand it in" or who .. " already has this quest", calm
+    end
+    if kind == "never" then return "Quest", "info", "This quest is not for " .. who, more ~= "" and aboutThem(more) .. "." or calm end
+    if kind == "later" then return "Quest", "info", who .. " cannot take this quest yet", more ~= "" and aboutThem(more) .. "." or calm end
+    if kind == "unknown" then
+        return escort and "Quest" or nil, "info", "Not known whether " .. who .. " has this quest", "They do not use DuoQuestGuard."
+    end
+    if not escort then return "Quest", "info", who .. " does not have this quest yet" end
+    local auto = ensureDB().autoStartEscort and not chk.autoStartCancelled
+    if range == "READY" then
+        return "Ready", "good", who .. " is here and ready",
+            escortAutoStartTimer and "The escort starts in a second. Click here to wait instead." or "You can accept now."
+    end
+    return "Waiting", "wait", "Waiting for " .. who .. ", who is " .. (FAR_WORDS[range] or "not here"),
+        range == "OFFLINE" and "Does not have this quest and would miss the escort."
+            or "Does not have this quest yet. " .. (auto and "Starts when you are together." or "Accept when you are together.")
+end
+
+local function buildViewFrame(dialog)
+    local f = CreateFrame("Button", "DuoQuestGuardQuestView", dialog)
+    f:SetFrameLevel((dialog:GetFrameLevel() or 1) + 5)
+    f.upper, f.lower = f:CreateTexture(nil, "BACKGROUND"), f:CreateTexture(nil, "BACKGROUND")
+    f.rows = {}
+    for i = 1, 4 do
+        local r = { icon = f:CreateTexture(nil, "ARTWORK"), text = f:CreateFontString(nil, "OVERLAY", "GameFontNormal"),
+            sub = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall") }
+        if DUIFont_Quest_Paragraph then r.text:SetFontObject(DUIFont_Quest_Paragraph) end
+        if DUIFont_Item then r.sub:SetFontObject(DUIFont_Item) end
+        r.text:SetPoint("TOPLEFT", r.icon, "TOPRIGHT", 7, 0)
+        r.sub:SetPoint("TOPLEFT", r.text, "BOTTOMLEFT", 0, -3)
+        for _, s in ipairs({ r.text, r.sub }) do s:SetJustifyH("LEFT") s:SetWordWrap(false) end
+        f.rows[i] = r
+    end
+    -- Stop the escort that is about to start by itself
+    f:SetScript("OnClick", function()
+        if not escortAutoStartTimer then return end
+        cancelEscortAutoStart()
+        if activeEscortCheck then activeEscortCheck.autoStartCancelled = true end
+        renderQuestView()
+    end)
+    f:Hide()
+    return f
+end
+
+renderQuestView = function()
+    local dialog = _G.DUIQuestFrame
+    if viewFrame then viewFrame:Hide() end
+    if not view or not ensureDB().questView or not inParty() or not dialog or not dialog:IsShown() then return false end
+    local units, lines = getPartyUnitsStatus(), {}
+    for i = 1, 4 do
+        local unit = "party" .. i
+        local who = check(UnitExists, unit) and shortName((safe(UnitName, unit))) or ""
+        if who ~= "" then
+            local icon, color, text, sub = viewRow(who, units[who])
+            if icon then lines[#lines + 1] = { icon = icon, color = color, text = text, sub = sub } end
+        end
+    end
+    if not lines[1] then return false end
+    viewFrame = viewFrame or buildViewFrame(dialog)
+
+    local f, dark = viewFrame, DialogueUI_DB and DialogueUI_DB.Theme == 2
+    local width = (dialog:GetWidth() or 444) * 0.9
+    local u = width / 757                                   -- one pixel of the parchment
+    local small = #lines > 2                                -- many of us: only the first line of each
+    local y, inner = 9, width - 44
+    for i, r in ipairs(f.rows) do
+        local l = lines[i]
+        local sub = l and not small and l.sub or nil
+        r.icon:SetShown(l ~= nil)
+        r.text:SetShown(l ~= nil)
+        r.sub:SetShown(sub ~= nil)
+        if l then
+            local size = sub and 30 or 17
+            local c = VIEW_COLORS[l.color][dark and 2 or 1]
+            local plain = VIEW_COLORS.info[dark and 2 or 1]
+            r.icon:SetTexture(ICONS .. l.icon)
+            r.icon:SetSize(size, size)
+            r.icon:ClearAllPoints()
+            r.icon:SetPoint("TOPLEFT", f, "TOPLEFT", 20, -y)
+            r.text:SetWidth(inner - size)
+            r.text:SetText(l.text)
+            r.text:SetTextColor(c[1], c[2], c[3])
+            r.sub:SetWidth(inner - size)
+            r.sub:SetText(sub or "")
+            r.sub:SetTextColor(plain[1], plain[2], plain[3])
+            y = y + (sub and 35 or 20)
+        end
+    end
+    local height = y + 10
+    f:SetSize(width, height)
+    f:ClearAllPoints()
+    local room = dialog:GetBottom()
+    if room and room < height + 16 then                     -- a very large quest window: beside it instead
+        local cx = dialog:GetCenter()
+        local onRight = cx and cx * dialog:GetEffectiveScale() > UIParent:GetWidth() * UIParent:GetEffectiveScale() / 2
+        f:SetPoint(onRight and "BOTTOMRIGHT" or "BOTTOMLEFT", dialog, onRight and "BOTTOMLEFT" or "BOTTOMRIGHT", onRight and -16 or 16, 24)
+    else
+        f:SetPoint("TOP", dialog, "BOTTOM", 0, -4)
+    end
+
+    -- The upper half has the top of the parchment and the lower half its bottom, so it fits any height
+    local art = "Interface\\AddOns\\DialogueUI\\Art\\" .. (dark and "Theme_Dark" or "Theme_Brown") .. "\\Parchment.png"
+    local half = height / 2 / u
+    local left, sheet = (SHEET_LEFT - 0.5) * 1024 * u, (SHEET_RIGHT - SHEET_LEFT) * 1024 * u
+    f.upper:SetTexture(art)
+    f.upper:SetTexCoord(SHEET_LEFT, SHEET_RIGHT, SHEET_ABOVE / 2048, (SHEET_TOP + half) / 2048)
+    f.upper:SetSize(sheet, (SHEET_TOP - SHEET_ABOVE + half) * u)
+    f.upper:ClearAllPoints()
+    f.upper:SetPoint("BOTTOMLEFT", f, "CENTER", left, 0)
+    f.lower:SetTexture(art)
+    f.lower:SetTexCoord(SHEET_LEFT, SHEET_RIGHT, (SHEET_BOTTOM - half) / 2048, SHEET_BELOW / 2048)
+    f.lower:SetSize(sheet, (SHEET_BELOW - SHEET_BOTTOM + half) * u)
+    f.lower:ClearAllPoints()
+    f.lower:SetPoint("TOPLEFT", f, "CENTER", left, 0)
+    f:EnableMouse(escortAutoStartTimer ~= nil)
+    f:Show()
+    return true
+end
+
+local function closeQuestView()
+    view = nil
+    if viewTicker and viewTicker.Cancel then viewTicker:Cancel() end
+    viewTicker = nil
+    if viewFrame then viewFrame:Hide() end
+end
+
+local askedAt = {}
+
+local function openQuestView(qid, giving)
+    closeQuestView()
+    if not qid or qid <= 0 or not inParty() then return end
+    view = { qid = qid, giving = giving }
+    if hasAnyPeer() and GetTime() - (askedAt[qid] or -99) > 3 then
+        askedAt[qid], answers[qid] = GetTime(), nil
+        sendParty("QST_CHK|" .. qid)
+    end
+    renderQuestView()
+    if not C_Timer then return end
+    -- DialogueUI may open its window after this, and the answers take a moment
+    if C_Timer.After then C_Timer.After(0.1, function() if view then renderQuestView() end end) end
+    if C_Timer.NewTicker then
+        viewTicker = C_Timer.NewTicker(1, function()
+            if view and inParty() then renderQuestView() else closeQuestView() end
         end)
     end
 end
@@ -1264,6 +1513,8 @@ local function handleAddonMessage(sender, msg)
         if qid > 0 then
             partnerState[who].quests[qid] = nil
             partnerState[who].completed[qid] = true
+            answerFrom(who, qid, "DONE")
+            if view and view.qid == qid then renderQuestView() end
             local w = waitingOnPartner[qid]
             if w and w.peers[who] then
                 w.peers[who] = { replied = true, done = true, text = "" }
@@ -1275,6 +1526,32 @@ local function handleAddonMessage(sender, msg)
         if rest and rest ~= "" then
             ns.LearnEscortTitle(rest)
         end
+
+    elseif cmd == "QST_CHK" then
+        local qid = tonumber(rest) or 0
+        if qid <= 0 then return end
+        scanMyQuests()
+        if myQuests[qid] then
+            local done, left = getQuestProgressInfo(qid)
+            sendParty(string.format("QST_RES|%d|HAVE|%d|%s", qid, done and 1 or 0, (left or ""):gsub("|", ""):sub(1, 100)))
+        elseif isQuestCompleted(qid) then
+            sendParty(string.format("QST_RES|%d|DONE|0|", qid))
+        else
+            local kind, reason = whyNotForMe(qid)
+            local state = kind == "never" and "NEVER" or kind == "later" and "LATER" or "NEED"
+            sendParty(string.format("QST_RES|%d|%s|0|%s", qid, state, state ~= "NEED" and (reason or ""):gsub("|", ""):sub(1, 100) or ""))
+        end
+
+    elseif cmd == "QST_RES" then
+        local qidStr, state, done, text = rest:match("^(%d+)|(%u+)|([01])|(.*)$")
+        local qid = tonumber(qidStr) or 0
+        if qid <= 0 then return end
+        answerFrom(who, qid, state, done == "1", text)
+        if activeEscortCheck and activeEscortCheck.qid == qid then
+            renderEscortCheckBanner(false)
+            if ns.ResumeRXPAutoAccept then ns.ResumeRXPAutoAccept(qid) end
+        end
+        if view and view.qid == qid then renderQuestView() end
 
     elseif cmd == "ESC_CHK" then
         local qidStr, title = rest:match("^(%d+)|(.*)$")
@@ -1340,6 +1617,8 @@ local function handleAddonMessage(sender, msg)
         local qid = tonumber(qidStr) or 0
         if qid > 0 then
             partnerState[who].quests[qid] = true
+            answers[qid] = nil
+            if view and view.qid == qid then renderQuestView() end
             scanMyQuests()
             if db.syncEnabled and not myQuests[qid] and not isQuestCompleted(qid) then
                 title = (title and title ~= "" and title) or getQuestTitleByID(qid)
@@ -1485,18 +1764,15 @@ local function shouldPauseRXPForEscort(titleOrId)
 
     local title = (GetTitleText and safe(GetTitleText)) or ""
     local qtext = (GetQuestText and safe(GetQuestText)) or ""
-    if myQuests[qid] or not ns.IsEscortQuest(qid, title, qtext) then
+    if myQuests[qid] or not ns.IsEscortQuest(qid, title, qtext, GetObjectiveText and safe(GetObjectiveText)) then
         return false
     end
 
     local unitStates = getPartyUnitsStatus()
     for name, ustate in pairs(unitStates) do
-        local ps = partnerState[name]
-        local alreadyDone = ps and ps.completed and ps.completed[qid]
-        local alreadyHas = ps and ps.quests and ps.quests[qid]
         -- Always pause RXP auto-accept on an escort quest if any party member still needs it,
         -- so RXP never ninja-starts the escort before DuoQuestGuard's pre-check completes!
-        if not alreadyDone and not alreadyHas then
+        if not NO_WAIT[(standing(name, qid))] then
             return true, name, ustate
         end
     end
@@ -1611,6 +1887,10 @@ local EVENTS = {
     "BAG_UPDATE_DELAYED",
     "QUEST_LOG_UPDATE",
     "QUEST_DETAIL",
+    "QUEST_PROGRESS",
+    "QUEST_COMPLETE",
+    "QUEST_GREETING",
+    "GOSSIP_SHOW",
     "QUEST_ACCEPTED",
     "QUEST_ACCEPT_CONFIRM",
     "QUEST_TURNED_IN",
@@ -1662,6 +1942,8 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             dropOfflinePeers()
         else
             partnerState = {}
+            answers = {}
+            closeQuestView()
             activeEscortCheck = nil
             for qid in pairs(waitingOnPartner) do releaseRXPHold(qid, true) end
             dismissedReadyCheck = {}
@@ -1684,12 +1966,13 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         local qid = (GetQuestID and safe(GetQuestID)) or 0
         local title = (GetTitleText and safe(GetTitleText)) or ""
         local qtext = (GetQuestText and safe(GetQuestText)) or ""
+        local objective = GetObjectiveText and safe(GetObjectiveText)
 
         -- Auto-accept ONLY non-escort quests that WE explicitly requested via NEED_SHARE within 30s
         local exp = qid > 0 and expectedSharedQuests[qid] or nil
         if exp and GetTime() <= (exp.expiresAt or 0) then
             expectedSharedQuests[qid] = nil
-            if db.autoAcceptShared and not inCombat() and not ns.IsEscortQuest(qid, title, qtext) and AcceptQuest then
+            if db.autoAcceptShared and not inCombat() and not ns.IsEscortQuest(qid, title, qtext, objective) and AcceptQuest then
                 safe(AcceptQuest)
                 playAlertSound(false)
                 showBanner(
@@ -1702,8 +1985,9 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             end
         end
 
+        openQuestView(qid, true)
         if not db.escortGuard or not hasAnyPeer() then return end
-        if ns.IsEscortQuest(qid, title, qtext) then
+        if ns.IsEscortQuest(qid, title, qtext, objective) then
             local alreadyPaused = activeEscortCheck and activeEscortCheck.qid == qid and activeEscortCheck.rxpPaused
             activeEscortCheck = {
                 qid = qid,
@@ -1723,11 +2007,16 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             activeEscortCheck = nil
             stopEscortTicker()
         end
+    elseif event == "QUEST_PROGRESS" or event == "QUEST_COMPLETE" then
+        openQuestView((GetQuestID and safe(GetQuestID)) or 0, false)
+    elseif event == "QUEST_GREETING" or event == "GOSSIP_SHOW" then
+        closeQuestView()
     elseif event == "QUEST_ACCEPTED" then
         local qid = tonumber(arg2) or tonumber(arg1) or 0
         scanMyQuests()
         stopEscortTicker()
         activeEscortCheck = nil
+        closeQuestView()
         hideEscortCheckBanner()
         if not inParty() or qid <= 0 then return end
         local qinfo = myQuests[qid]
@@ -1782,6 +2071,7 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         end
     elseif event == "QUEST_FINISHED" then
         activeEscortCheck = nil
+        closeQuestView()
         stopEscortTicker()
         hideEscortCheckBanner()
     end
@@ -1942,6 +2232,8 @@ showConfigWindow = function()
                   tip = "Keeps the step and its targets until you have both finished the quest. Also shows what your partner has left." },
             } },
             { "Banner", RIGHT, -200, {
+                { key = "questView", label = "Show partner in the quest window",
+                  tip = "With DialogueUI: a small scroll under the quest says whether your partner has it, has done it or needs it." },
                 { key = "sound", label = "Play sounds", tip = "Sounds for warnings and messages." },
                 { key = "locked", label = "Lock position", tip = "Shift + left-drag still moves it." },
             } },
