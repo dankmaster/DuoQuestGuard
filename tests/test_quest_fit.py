@@ -68,7 +68,9 @@ def load_quests():
                 continue
             q = quests.setdefault(int(m[1]), {})
             if m[2] == "S":
-                q.update({KEYS[k]: x for k, x in v.items() if k in KEYS})
+                # A record with keys 1, 2, 3 ... comes as a list
+                pairs = v.items() if isinstance(v, dict) else enumerate(v, 1)
+                q.update({KEYS[k]: x for k, x in pairs if k in KEYS})
             else:
                 q[KEYS[int(m[2])]] = v
     return quests

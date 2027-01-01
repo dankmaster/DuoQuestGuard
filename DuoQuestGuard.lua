@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.10.0"
+local VERSION = "1.10.1"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -97,13 +97,48 @@ local function hasAnyPeer()
     return next(partnerState) ~= nil
 end
 
-local function sendParty(msg)
-    if not inParty() then return end
-    if C_ChatInfo and C_ChatInfo.SendAddonMessage then
-        safe(C_ChatInfo.SendAddonMessage, PREFIX, msg, "PARTY")
-    elseif SendAddonMessage then
-        safe(SendAddonMessage, PREFIX, msg, "PARTY")
+-- Everything goes out through a box. The game takes about ten messages at once and then one a second; what it refuses is sent
+-- again. Questions and answers go before the long quest list, and a newer message about the same thing (slot) replaces the older.
+local box, credit, creditAt, waitUntil, pumping = {}, 8, 0, 0, false
+local AGAIN_IF = { [3] = true, [8] = true, [9] = true, [11] = true } -- Enum.SendAddonMessageResult: too fast (3, 8), trouble (9), closed just now (11)
+
+local function pumpBox()
+    local now = GetTime()
+    credit, creditAt = math.min(8, credit + now - creditAt), now
+    if not inParty() then box = {} end
+    while box[1] and credit >= 1 and now >= waitUntil do
+        local at = 1
+        for i, m in ipairs(box) do
+            if not m.list then at = i break end
+        end
+        local m = box[at]
+        local send = C_ChatInfo and C_ChatInfo.SendAddonMessage or SendAddonMessage
+        local result = send and safe(send, PREFIX, m.text, "PARTY")
+        if AGAIN_IF[result] and m.tries < 10 then
+            m.tries, waitUntil = m.tries + 1, now + 2
+        else
+            table.remove(box, at)
+            credit = credit - 1
+        end
     end
+    if box[1] and not pumping and C_Timer and C_Timer.After then
+        pumping = true
+        C_Timer.After(1, function()
+            pumping = false
+            pumpBox()
+        end)
+    end
+end
+
+local function sendParty(msg, slot, list)
+    if not inParty() then return end
+    if slot then
+        for i = #box, 1, -1 do
+            if box[i].slot == slot then table.remove(box, i) end
+        end
+    end
+    box[#box + 1] = { text = msg, slot = slot, list = list, tries = 0 }
+    pumpBox()
 end
 
 local function playAlertSound(urgent)
@@ -454,9 +489,9 @@ local function checkMyQuestCompletionsAndProgress()
         local done, progText = getQuestProgressInfo(qid)
         if done then
             partnerWaitingOnMe[qid] = nil
-            sendParty(string.format("QDONE_RES|%d|1|", qid))
+            sendParty(string.format("QDONE_RES|%d|1|", qid), "done" .. qid)
         else
-            sendParty(string.format("QDONE_RES|%d|0|%s", qid, (progText or ""):sub(1, 100)))
+            sendParty(string.format("QDONE_RES|%d|0|%s", qid, (progText or ""):sub(1, 100)), "done" .. qid)
         end
     end
     -- 2. Detect newly completed quests on our side and trigger Ready-Check if partner also has it
@@ -1434,12 +1469,19 @@ end
 -- Silent Chunked Party Sync Protocol (PREFIX = "DQG1")
 ---------------------------------------------------------------------------
 
-local function broadcastQuestList()
+local listTold, listToldAt = nil, 0
+
+-- force: somebody asked, or has just come. Otherwise the same list again only once a minute.
+local function broadcastQuestList(force)
     if not inParty() then return end
     local ids = {}
     for qid in pairs(myQuests) do
         ids[#ids + 1] = tostring(qid)
     end
+    table.sort(ids)
+    local all = table.concat(ids, ",")
+    if not force and all == listTold and GetTime() - listToldAt < 60 then return end
+    listTold, listToldAt = all, GetTime()
     local chunks, cur, curLen = {}, {}, 0
     for _, s in ipairs(ids) do
         if curLen + #s + 1 > 190 and #cur > 0 then
@@ -1455,19 +1497,26 @@ local function broadcastQuestList()
         chunks[#chunks + 1] = table.concat(cur, ",")
     end
     local total = #chunks
+    for i = #box, 1, -1 do
+        if box[i].list then table.remove(box, i) end
+    end
     for i = 1, total do
-        sendParty(string.format("SY|%d|%d|%s", i, total, chunks[i]))
+        sendParty(string.format("SY|%d|%d|%s", i, total, chunks[i]), nil, true)
     end
 end
 
-local function scheduleQuestSync()
+local syncForced = false
+
+local function scheduleQuestSync(force)
+    syncForced = syncForced or force or false
     if syncTimer then return end
     if C_Timer and C_Timer.After then
         syncTimer = true
         C_Timer.After(1.5, function()
             syncTimer = nil
             scanMyQuests()
-            broadcastQuestList()
+            broadcastQuestList(syncForced)
+            syncForced = false
         end)
     else
         scanMyQuests()
@@ -1487,7 +1536,7 @@ local function handleAddonMessage(sender, msg)
 
     if cmd == "PING" then
         scanMyQuests()
-        broadcastQuestList()
+        broadcastQuestList(true)
         resendReadyChecks(who)
 
     elseif cmd == "SY" then
@@ -1496,16 +1545,20 @@ local function handleAddonMessage(sender, msg)
         if idx == 1 then partnerState[who].syncBuf = {} end
         partnerState[who].syncBuf[idx] = listStr or ""
         if idx >= tot then
-            local q = {}
+            local buf, whole, q = partnerState[who].syncBuf, true, {}
+            partnerState[who].syncBuf = {}
             for i = 1, tot do
-                local part = partnerState[who].syncBuf[i] or ""
-                for idStr in part:gmatch("(%d+)") do
+                whole = whole and buf[i] ~= nil
+                for idStr in (buf[i] or ""):gmatch("(%d+)") do
                     local id = tonumber(idStr)
                     if id then q[id] = true end
                 end
             end
-            partnerState[who].quests = q
-            partnerState[who].syncBuf = {}
+            if whole then
+                partnerState[who].quests = q
+            else -- a part was lost: keep what I knew and ask for the list again
+                sendParty("PING", "ping")
+            end
         end
 
     elseif cmd == "DONE" then
@@ -1915,8 +1968,8 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         scanBagsForQuestStartItems(false)
         installRXPBridge()
         if inParty() then
-            sendParty("PING")
-            scheduleQuestSync()
+            sendParty("PING", "ping")
+            scheduleQuestSync(true)
         end
     elseif event == "PLAYER_REGEN_ENABLED" then
         if next(pendingAutoShares) ~= nil and inParty() then
@@ -1937,8 +1990,8 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         end
     elseif event == "GROUP_ROSTER_UPDATE" then
         if inParty() then
-            sendParty("PING")
-            scheduleQuestSync()
+            sendParty("PING", "ping")
+            scheduleQuestSync(true)
             dropOfflinePeers()
         else
             partnerState = {}
@@ -2118,7 +2171,7 @@ local function printQuestDiff()
         end
     end
     if not anyPeer then
-        sendParty("PING")
+        sendParty("PING", "ping")
         print("|cff00ff99[DuoQuestGuard]|r No synced partner yet — sent silent PING. Make sure your partner has DuoQuestGuard enabled and try /dqg diff again in 2 sec.")
     end
 end
@@ -2313,7 +2366,7 @@ showConfigWindow = function()
 
         makeBtn("Sync now", function()
             scanMyQuests()
-            sendParty("PING")
+            sendParty("PING", "ping")
             broadcastQuestList()
             print("|cff00ff99[DuoQuestGuard]|r Triggered silent party quest sync.")
         end)
@@ -2377,7 +2430,7 @@ SlashCmdList["DUOQUESTGUARD"] = function(msg)
         printQuestDiff()
     elseif cmd == "sync" and arg == "now" then
         scanMyQuests()
-        sendParty("PING")
+        sendParty("PING", "ping")
         broadcastQuestList()
         print("|cff00ff99[DuoQuestGuard]|r Triggered silent party quest sync.")
     elseif cmd == "sound" then
