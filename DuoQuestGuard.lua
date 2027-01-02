@@ -6,7 +6,7 @@
 
 local ADDON_NAME, ns = ...
 local PREFIX = "DQG1"
-local VERSION = "1.10.1"
+local VERSION = "1.11.0"
 
 local frame = CreateFrame("Frame", "DuoQuestGuardFrame")
 local partnerState = {}      -- [shortName] = { quests = { [qid]=true }, completed = { [qid]=true }, syncBuf = {}, lastSeen = time() }
@@ -885,6 +885,18 @@ local BANNER_STYLES = {
         icon   = ICONS .. "Step",
         tag    = "DUO READY CHECK",
     },
+    writ = {
+        accent = { 0.96, 0.75, 0.16 },
+        title  = { 1.00, 0.84, 0.25 },
+        icon   = ICONS .. "Quest",
+        tag    = "CRAFTSMAN'S WRIT",
+    },
+    loot = {
+        accent = { 0.96, 0.75, 0.16 },
+        title  = { 1.00, 0.84, 0.25 },
+        icon   = ICONS .. "Quest",
+        tag    = "QUEST ITEM",
+    },
     info = {
         accent = { 0.26, 0.72, 0.96 },
         title  = { 0.55, 0.86, 1.00 },
@@ -1524,6 +1536,84 @@ local function scheduleQuestSync(force)
     end
 end
 
+---------------------------------------------------------------------------
+-- Craftsman's Writs start a quest too, but nobody else gets one by looting along: each of us has our own, with a customer
+-- somewhere. So the banner says what it asks for, who takes it and whether I can help. Customers and recipes come from
+-- WritMaster when it is here.
+---------------------------------------------------------------------------
+local writs = { new = {} }
+
+function writs.known(itemID, qid)
+    local wm = _G.InriWritMaster
+    local w = type(wm) == "table" and type(wm.byQuest) == "table" and wm.byQuest[qid] or nil
+    if w and w.w == itemID then return w, wm end
+end
+
+function writs.is(itemID, qid, name)
+    return itemID > 0 and qid > 0 and (writs.known(itemID, qid) ~= nil or type(name) == "string" and name:find("^Craftsman's Writ") ~= nil)
+end
+
+-- What I can do: "have", "make" or nil. Not what my own open writ needs.
+function writs.mine(w, wm)
+    local need = w.n or 1
+    local have = safe(GetItemCount or C_Item and C_Item.GetItemCount, w.i) or 0
+    local own = safe(GetItemCount or C_Item and C_Item.GetItemCount, w.w) or 0
+    if own > 0 and not isQuestCompleted(w.q) then have = have - need end
+    if have >= need then return "have" end
+    if wm.cdb and wm.cdb.known and wm.cdb.known[w.i] then return "make" end
+end
+
+function writs.show(who, list)
+    local function itemOf(e)
+        return e.w and (C_Item and C_Item.GetItemNameByID and safe(C_Item.GetItemNameByID, e.w.i)) or e.name:match("^[^:]+:%s*(.+)$") or e.name
+    end
+    if #list == 1 then
+        local e = list[1]
+        local text = {}
+        if e.w then
+            local npc, map
+            if e.wm.H and e.wm.H.Customer then npc, map = safe(e.wm.H.Customer, e.w) end
+            local zone = map and e.wm.H.ZoneName and safe(e.wm.H.ZoneName, map)
+            if npc and zone then text[1] = npc .. " in " .. zone .. " takes it." end
+            local can = writs.mine(e.w, e.wm)
+            if can == "have" then text[#text + 1] = "You have one in your bags to give."
+            elseif can == "make" then text[#text + 1] = "You can make it." end
+            if (safe(GetItemCount or C_Item and C_Item.GetItemCount, e.w.w) or 0) > 0 and not isQuestCompleted(e.w.q) then
+                text[#text + 1] = "You have the same writ: deliver together."
+            end
+        end
+        if not text[1] then text[1] = "Each writ is an order of its own, so there is nothing for you to loot here." end
+        showBanner("writ", who .. " got a writ for " .. itemOf(e), table.concat(text, " "), 10)
+        return
+    end
+    local can = {}
+    for _, e in ipairs(list) do if e.w and writs.mine(e.w, e.wm) then can[#can + 1] = itemOf(e) end end
+    local more = #can > 3 and " and " .. (#can - 3) .. " more" or ""
+    showBanner("writ", who .. " got " .. #list .. " writs",
+        can[1] and "You have or can make: " .. table.concat(can, ", ", 1, math.min(3, #can)) .. more .. "." or "Each one is an order of its own. " .. (list[1].wm and "WritMaster (/writ) shows where they go." or ""), 10)
+end
+
+-- Several often come at once, out of the mail. They get one banner together, and never on top of an escort that waits.
+function writs.heard(who, itemID, qid, name)
+    local list = writs.new[who]
+    if not list then
+        list = {}
+        writs.new[who] = list
+        local function show()
+            if alertFrame and alertFrame:IsShown() and alertFrame.isEscortCheck then
+                C_Timer.After(5, show)
+                return
+            end
+            writs.new[who] = nil
+            writs.show(who, list)
+        end
+        C_Timer.After(2, show)
+    end
+    for _, e in ipairs(list) do if e.id == itemID then return end end
+    local w, wm = writs.known(itemID, qid)
+    list[#list + 1] = { id = itemID, w = w, wm = wm, name = name ~= "" and name or "Item #" .. itemID }
+end
+
 local function handleAddonMessage(sender, msg)
     local me = shortName(UnitName("player"))
     local who = shortName(sender)
@@ -1744,14 +1834,16 @@ local function handleAddonMessage(sender, msg)
         local itemStr, qidStr, itemName = rest:match("^(%d+)|(%d+)|(.*)$")
         local itemID = tonumber(itemStr) or 0
         local qid = tonumber(qidStr) or 0
-        if db.questItemAlert and itemID > 0 and qid > 0 then
+        if db.questItemAlert and writs.is(itemID, qid, itemName) then
+            writs.heard(who, itemID, qid, itemName)
+        elseif db.questItemAlert and itemID > 0 and qid > 0 then
             scanMyQuests()
             if not myQuests[qid] and not isQuestCompleted(qid) and not hasItemInBags(itemID)
                 and whyNotForMe(qid) ~= "never" then
                 itemName = (itemName and itemName ~= "" and itemName) or ("Item #" .. tostring(itemID))
                 playAlertSound(false)
                 showBanner(
-                    "alert",
+                    "loot",
                     who .. " looted a Quest-Starting Item!",
                     string.format("[%s] — Stay & keep looting until you get yours too!", itemName),
                     12
